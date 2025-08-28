@@ -58,6 +58,8 @@
     <None Include="..\..\README_RU.md">
       <Filter>Documemtation</Filter>
     </None>
+    <None Include="vcpkg.json" />
+    <None Include="vcpkg-configuration.json" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="..\..\src\http_client_udr.rc">

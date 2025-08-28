@@ -71,20 +71,35 @@
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <OutDir>$(SolutionDir)build\$(ProjectName)\windows-x64\$(Configuration)\</OutDir>
-    <IntDir>$(SolutionDir)build\$(ProjectName)\windows-x64\$(Configuration)\tmp\</IntDir>
+    <OutDir>$(SolutionDir)build\$(ProjectName)\windows-$(PlatformTarget)\$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)build\$(ProjectName)\windows-$(PlatformTarget)\$(Configuration)\tmp\</IntDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <OutDir>$(SolutionDir)build\$(ProjectName)\windows-x64\$(Configuration)\</OutDir>
-    <IntDir>$(SolutionDir)build\$(ProjectName)\windows-x64\$(Configuration)\tmp\</IntDir>
+    <OutDir>$(SolutionDir)build\$(ProjectName)\windows-$(PlatformTarget)\$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)build\$(ProjectName)\windows-$(PlatformTarget)\$(Configuration)\tmp\</IntDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
-    <OutDir>$(SolutionDir)build\$(ProjectName)\windows-x86\$(Configuration)\</OutDir>
-    <IntDir>$(SolutionDir)build\$(ProjectName)\windows-x86\$(Configuration)\tmp\</IntDir>
+    <OutDir>$(SolutionDir)build\$(ProjectName)\windows-$(PlatformTarget)\$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)build\$(ProjectName)\windows-$(PlatformTarget)\$(Configuration)\tmp\</IntDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
-    <OutDir>$(SolutionDir)build\$(ProjectName)\windows-x86\$(Configuration)\</OutDir>
-    <IntDir>$(SolutionDir)build\$(ProjectName)\windows-x86\$(Configuration)\tmp\</IntDir>
+    <OutDir>$(SolutionDir)build\$(ProjectName)\windows-$(PlatformTarget)\$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)build\$(ProjectName)\windows-$(PlatformTarget)\$(Configuration)\tmp\</IntDir>
+  </PropertyGroup>
+  <PropertyGroup Label="Vcpkg">
+    <VcpkgEnableManifest>true</VcpkgEnableManifest>
+  </PropertyGroup>
+  <PropertyGroup Label="Vcpkg" Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+    <VcpkgInstalledDir>$(SolutionDir)build\$(ProjectName)\vcpkg_installed\windows-$(PlatformTarget)</VcpkgInstalledDir>
+  </PropertyGroup>
+  <PropertyGroup Label="Vcpkg" Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <VcpkgInstalledDir>$(SolutionDir)build\$(ProjectName)\vcpkg_installed\windows-$(PlatformTarget)</VcpkgInstalledDir>
+  </PropertyGroup>
+  <PropertyGroup Label="Vcpkg" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <VcpkgInstalledDir>$(SolutionDir)build\$(ProjectName)\vcpkg_installed\windows-$(PlatformTarget)</VcpkgInstalledDir>
+  </PropertyGroup>
+  <PropertyGroup Label="Vcpkg" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <VcpkgInstalledDir>$(SolutionDir)build\$(ProjectName)\vcpkg_installed\windows-$(PlatformTarget)</VcpkgInstalledDir>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
@@ -210,6 +225,8 @@
     <None Include="..\..\sql\http_client_install.sql" />
     <None Include="..\..\README.md" />
     <None Include="..\..\sql\http_client_uninstall.sql" />
+    <None Include="vcpkg-configuration.json" />
+    <None Include="vcpkg.json" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="..\..\src\http_client_udr.rc" />

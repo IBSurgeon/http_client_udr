@@ -17,7 +17,7 @@
  *  The Original Code was created by Simonov Denis
  *  for the open source project "IBSurgeon Http Client UDR".
  *
- *  Copyright (c) 2023 Simonov Denis <sim-mail@list.ru>
+ *  Copyright (c) 2023-2025 Simonov Denis <sim-mail@list.ru>
  *  and all contributors signed below.
  *
  *  All Rights Reserved.
@@ -26,9 +26,10 @@
 
 #include "UDR.h"
 #include <string>
+#include <string_view>
 #include <memory>
 #include <vector>
-#include <map>
+#include <unordered_map>
 #include <algorithm>
 #include <sstream>
 #include <cstdarg>
@@ -44,478 +45,507 @@
   (LIBCURL_VERSION_NUM >= CURL_VERSION_BITS(x, y, z))
 #endif
 
-constexpr unsigned int BUFFER_LARGE = 16384;
-constexpr unsigned int MAX_SEGMENT_SIZE = 65535;
+namespace {
 
-// trim from start (in place)
-static inline void ltrim(std::string& s) {
-    s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](unsigned char ch) {
-        return !std::isspace(ch);
-    }));
-}
+    constexpr unsigned int BUFFER_LARGE = 16384;
+    constexpr size_t MAX_SEGMENT_SIZE = 65535;
 
-// trim from end (in place)
-static inline void rtrim(std::string& s) {
-    s.erase(std::find_if(s.rbegin(), s.rend(), [](unsigned char ch) {
-        return !std::isspace(ch);
-    }).base(), s.end());
-}
+    // trim from start (in place)
+    static inline void ltrim(std::string& s) {
+        s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](unsigned char ch) {
+            return !std::isspace(ch);
+            }));
+    }
 
-// trim from both ends (in place)
-static inline void trim(std::string& s) {
-    rtrim(s);
-    ltrim(s);
-}
+    // trim from end (in place)
+    static inline void rtrim(std::string& s) {
+        s.erase(std::find_if(s.rbegin(), s.rend(), [](unsigned char ch) {
+            return !std::isspace(ch);
+            }).base(), s.end());
+    }
 
-template <typename T>
-class AutoCurlCleanupClear
-{
-public:
-    static void clear(T* ptr)
+    // trim from both ends (in place)
+    static inline void trim(std::string& s) {
+        rtrim(s);
+        ltrim(s);
+    }
+
+    template <typename T>
+    class AutoCurlFreeClear
     {
-        if (ptr)
-            curl_easy_cleanup(ptr);
-    }
-};
-
-template <typename T>
-class AutoCurlUrlCleanupClear
-{
-public:
-    static void clear(T* ptr)
-    {
-        if (ptr)
-            curl_url_cleanup(ptr);
-    }
-};
-
-template <typename T>
-class AutoCurlHeadersFreeClear
-{
-public:
-    static void clear(T* ptr)
-    {
-        if (ptr)
-            curl_slist_free_all(ptr);
-    }
-};
-
-template <typename T> class AutoCurlCleanup : public Firebird::AutoImpl<T, AutoCurlCleanupClear<T> >
-{
-public:
-    AutoCurlCleanup(T* ptr = nullptr)
-        : Firebird::AutoImpl<T, AutoCurlCleanupClear<T> >(ptr)
-    {
-    }
-};
-
-template <typename T> class AutoCurlUrlCleanup : public Firebird::AutoImpl<T, AutoCurlUrlCleanupClear<T> >
-{
-public:
-    AutoCurlUrlCleanup(T* ptr = nullptr)
-        : Firebird::AutoImpl<T, AutoCurlUrlCleanupClear<T> >(ptr)
-    {
-    }
-};
-
-template <typename T> class AutoCurlHeadersFree : public Firebird::AutoImpl<T, AutoCurlHeadersFreeClear<T> >
-{
-public:
-    AutoCurlHeadersFree(T* ptr = nullptr)
-        : Firebird::AutoImpl<T, AutoCurlHeadersFreeClear<T> >(ptr)
-    {
-    }
-};
-
-
-enum class HttpMethod {
-    Get,
-    Head,
-    Post,
-    Put,
-    Patch,
-    Delete,
-    Options,
-    Trace,
-    None
-};
-
-HttpMethod getHttpMethod(const std::string& httpMethod)
-{
-    if (httpMethod == "GET") {
-        return HttpMethod::Get;
-    }
-    if (httpMethod == "HEAD") {
-        return HttpMethod::Head;
-    }
-    if (httpMethod == "POST") {
-        return HttpMethod::Post;
-    }
-    if (httpMethod == "PUT") {
-        return HttpMethod::Put;
-    }
-    if (httpMethod == "PATCH") {
-        return HttpMethod::Patch;
-    }
-    if (httpMethod == "DELETE") {
-        return HttpMethod::Delete;
-    }
-    if (httpMethod == "OPTIONS") {
-        return HttpMethod::Options;
-    }
-    if (httpMethod == "TRACE") {
-        return HttpMethod::Trace;
-    }
-    return HttpMethod::None;
-}
-
-[[noreturn]]
-void throwException(Firebird::ThrowStatusWrapper* const status, const char* message, ...)
-{
-    std::vector<char> buffer(BUFFER_LARGE);
-
-    va_list ptr;
-    va_start(ptr, message);
-    vsnprintf(buffer.data(), BUFFER_LARGE, message, ptr);
-    va_end(ptr);
-
-    ISC_STATUS statusVector[] = {
-        isc_arg_gds, isc_random,
-        isc_arg_string, (ISC_STATUS)buffer.data(),
-        isc_arg_end
+    public:
+        static void clear(T* ptr)
+        {
+            if (ptr)
+                curl_free(ptr);
+        }
     };
-    throw Firebird::FbException(status, statusVector);
-}
 
-std::string extractResponseStatusText(long http_version, long statusCode, const std::string headers)
-{
-    // parse status text from header
-    std::string preStatusText;
-    switch (http_version) {
-    case CURL_HTTP_VERSION_1_0:
-        preStatusText = "HTTP/1.0";
-        break;
-    case CURL_HTTP_VERSION_1_1:
-        preStatusText = "HTTP/1.1";
-        break;
+    template <typename T>
+    class AutoCurlCleanupClear
+    {
+    public:
+        static void clear(T* ptr)
+        {
+            if (ptr)
+                curl_easy_cleanup(ptr);
+        }
+    };
+
+    template <typename T>
+    class AutoCurlUrlCleanupClear
+    {
+    public:
+        static void clear(T* ptr)
+        {
+            if (ptr)
+                curl_url_cleanup(ptr);
+        }
+    };
+
+    template <typename T>
+    class AutoCurlHeadersFreeClear
+    {
+    public:
+        static void clear(T* ptr)
+        {
+            if (ptr)
+                curl_slist_free_all(ptr);
+        }
+    };
+
+    template <typename T> class AutoCurlFree : public Firebird::AutoImpl<T, AutoCurlFreeClear<T> >
+    {
+    public:
+        AutoCurlFree(T* ptr = nullptr)
+            : Firebird::AutoImpl<T, AutoCurlFreeClear<T> >(ptr)
+        {
+        }
+    };
+
+    template <typename T> class AutoCurlCleanup : public Firebird::AutoImpl<T, AutoCurlCleanupClear<T> >
+    {
+    public:
+        AutoCurlCleanup(T* ptr = nullptr)
+            : Firebird::AutoImpl<T, AutoCurlCleanupClear<T> >(ptr)
+        {
+        }
+    };
+
+    template <typename T> class AutoCurlUrlCleanup : public Firebird::AutoImpl<T, AutoCurlUrlCleanupClear<T> >
+    {
+    public:
+        AutoCurlUrlCleanup(T* ptr = nullptr)
+            : Firebird::AutoImpl<T, AutoCurlUrlCleanupClear<T> >(ptr)
+        {
+        }
+    };
+
+    template <typename T> class AutoCurlHeadersFree : public Firebird::AutoImpl<T, AutoCurlHeadersFreeClear<T> >
+    {
+    public:
+        AutoCurlHeadersFree(T* ptr = nullptr)
+            : Firebird::AutoImpl<T, AutoCurlHeadersFreeClear<T> >(ptr)
+        {
+        }
+    };
+
+    [[noreturn]]
+    void throwException(Firebird::ThrowStatusWrapper* const status, const char* message, ...)
+    {
+        std::vector<char> buffer(BUFFER_LARGE);
+
+        va_list ptr;
+        va_start(ptr, message);
+        vsnprintf(buffer.data(), BUFFER_LARGE, message, ptr);
+        va_end(ptr);
+
+        ISC_STATUS statusVector[] = {
+            isc_arg_gds, isc_random,
+            isc_arg_string, (ISC_STATUS)buffer.data(),
+            isc_arg_end
+        };
+        throw Firebird::FbException(status, statusVector);
+    }
+
+    enum class HttpMethod {
+        Get,
+        Head,
+        Post,
+        Put,
+        Patch,
+        Delete,
+        Options,
+        Trace,
+        None
+    };
+
+    HttpMethod getHttpMethod(std::string_view httpMethod) noexcept
+    {
+        if (httpMethod == "GET") {
+            return HttpMethod::Get;
+        }
+        if (httpMethod == "HEAD") {
+            return HttpMethod::Head;
+        }
+        if (httpMethod == "POST") {
+            return HttpMethod::Post;
+        }
+        if (httpMethod == "PUT") {
+            return HttpMethod::Put;
+        }
+        if (httpMethod == "PATCH") {
+            return HttpMethod::Patch;
+        }
+        if (httpMethod == "DELETE") {
+            return HttpMethod::Delete;
+        }
+        if (httpMethod == "OPTIONS") {
+            return HttpMethod::Options;
+        }
+        if (httpMethod == "TRACE") {
+            return HttpMethod::Trace;
+        }
+        return HttpMethod::None;
+    }
+
+
+    std::string httpVersionToString(long http_version)
+    {
+        switch (http_version) {
+        case CURL_HTTP_VERSION_1_0:
+            return "HTTP/1.0";
+        case CURL_HTTP_VERSION_1_1:
+            return "HTTP/1.1";
 #if CURL_AT_LEAST_VERSION(7,33,0)
-    case CURL_HTTP_VERSION_2_0:
-        preStatusText = "HTTP/2";
-        break;
+        case CURL_HTTP_VERSION_2_0:
+            return "HTTP/2";
 #endif      
 #if CURL_AT_LEAST_VERSION(7,66,0)
-    case CURL_HTTP_VERSION_3:
-        preStatusText = "HTTP/3";
-        break;
-#endif          
-    }
-    preStatusText += " " + std::to_string(statusCode) + " ";
-
-    auto start = headers.find(preStatusText);
-    if (start == std::string::npos) return "";
-    
-    auto end = headers.find("\r\n", start + preStatusText.size());
-    if (end == std::string::npos) {
-        end = headers.find("\n", start + preStatusText.size());
-    }
-    if (end == std::string::npos) return "";
-    
-    auto offset = start + preStatusText.size();
-    return headers.substr(offset, end - offset);
-}
-
-
-size_t read_callback(char* ptr, size_t size, size_t nmemb, void* userdata)
-{
-    std::istream* from = reinterpret_cast<std::istream*>(userdata);
-    if (!from)
-        return CURL_READFUNC_ABORT;
-
-    if (from->eof()) return 0;
-
-    const size_t capacity = size * nmemb;
-    from->read(reinterpret_cast<char*>(ptr), capacity);
-
-    return from->gcount();
-}
-
-size_t write_data(void* ptr, size_t size, size_t nmemb, void* stream) 
-{
-    std::string data((const char*)ptr, (size_t)size * nmemb);
-    *((std::ostringstream*)stream) << data;
-    return size * nmemb;
-}
-
-std::map<long, std::string> parseCurlOptions(const std::string& options)
-{
-    std::map<long, std::string> optionValues;
-    size_t offset = 0;
-    while (offset < options.size()) {
-        size_t lPos = options.find("\r\n", offset);
-        if (lPos == std::string::npos) {
-            lPos = options.find("\n", offset);
+        case CURL_HTTP_VERSION_3:
+            return "HTTP/3";
+#endif        
+        default:
+            return "";
         }
-        std::string line = options.substr(offset, lPos - offset);
-        trim(line);
-        if (!line.empty()) {
-            size_t eqPos = line.find("=");
-            if (eqPos == std::string::npos)
-                throw std::runtime_error("Invalid options string");
-            std::string key = line.substr(0, eqPos);
-            trim(key);
-            std::transform(key.begin(), key.end(), key.begin(), ::toupper);
-            std::string value = line.substr(eqPos + 1);
-            trim(value);
+    }
 
-            if (key == "CURLOPT_DNS_SERVERS") {
-                optionValues[CURLOPT_DNS_SERVERS] = value;
-            }
-            else if (key == "CURLOPT_PORT") {
-                optionValues[CURLOPT_PORT] = value;
-            }
-            else if (key == "CURLOPT_PROXY") {
-                optionValues[CURLOPT_PROXY] = value;
-            }
+    using CURLoptionValues = std::unordered_map<CURLoption, std::string>;
+
+    CURLoption getCURLOptionFromString(std::string_view option)
+    {
+        if (option == "CURLOPT_DNS_SERVERS") {
+            return CURLOPT_DNS_SERVERS;
+        }
+        else if (option == "CURLOPT_PORT") {
+            return CURLOPT_PORT;
+        }
+        else if (option == "CURLOPT_PROXY") {
+            return CURLOPT_PROXY;
+        }
 #if CURL_AT_LEAST_VERSION(7,52,0)
-            else if (key == "CURLOPT_PRE_PROXY") {
-                optionValues[CURLOPT_PRE_PROXY] = value;
-            }
+        else if (option == "CURLOPT_PRE_PROXY") {
+            return CURLOPT_PRE_PROXY;
+        }
 #endif
-            else if (key == "CURLOPT_PROXYPORT") {
-                optionValues[CURLOPT_PROXYPORT] = value;
-            }
-            else if (key == "CURLOPT_PROXYUSERPWD") {
-                optionValues[CURLOPT_PROXYUSERPWD] = value;
-            }
-            else if (key == "CURLOPT_PROXYUSERNAME") {
-                optionValues[CURLOPT_PROXYUSERNAME] = value;
-            }
-            else if (key == "CURLOPT_PROXYPASSWORD") {
-                optionValues[CURLOPT_PROXYPASSWORD] = value;
-            }
+        else if (option == "CURLOPT_PROXYPORT") {
+            return CURLOPT_PROXYPORT;
+        }
+        else if (option == "CURLOPT_PROXYUSERPWD") {
+            return CURLOPT_PROXYUSERPWD;
+        }
+        else if (option == "CURLOPT_PROXYUSERNAME") {
+            return CURLOPT_PROXYUSERNAME;
+        }
+        else if (option == "CURLOPT_PROXYPASSWORD") {
+            return CURLOPT_PROXYPASSWORD;
+        }
 #if CURL_AT_LEAST_VERSION(7,52,0)
-            else if (key == "CURLOPT_PROXY_TLSAUTH_USERNAME") {
-                optionValues[CURLOPT_PROXY_TLSAUTH_USERNAME] = value;
-            }
-            else if (key == "CURLOPT_PROXY_TLSAUTH_PASSWORD") {
-                optionValues[CURLOPT_PROXY_TLSAUTH_PASSWORD] = value;
-            }
-            else if (key == "CURLOPT_PROXY_TLSAUTH_TYPE") {
-                optionValues[CURLOPT_PROXY_TLSAUTH_TYPE] = value;
-            }
+        else if (option == "CURLOPT_PROXY_TLSAUTH_USERNAME") {
+            return CURLOPT_PROXY_TLSAUTH_USERNAME;
+        }
+        else if (option == "CURLOPT_PROXY_TLSAUTH_PASSWORD") {
+            return CURLOPT_PROXY_TLSAUTH_PASSWORD;
+        }
+        else if (option == "CURLOPT_PROXY_TLSAUTH_TYPE") {
+            return CURLOPT_PROXY_TLSAUTH_TYPE;
+        }
 #endif
 #if CURL_AT_LEAST_VERSION(7,21,4)
-            else if (key == "CURLOPT_TLSAUTH_USERNAME") {
-                optionValues[CURLOPT_TLSAUTH_USERNAME] = value;
-            }
-            else if (key == "CURLOPT_TLSAUTH_PASSWORD") {
-                optionValues[CURLOPT_TLSAUTH_PASSWORD] = value;
-            }
-            else if (key == "CURLOPT_TLSAUTH_TYPE") {
-                optionValues[CURLOPT_TLSAUTH_TYPE] = value;
-            }
-#endif
-            else if (key == "CURLOPT_SSL_VERIFYHOST") {
-                optionValues[CURLOPT_SSL_VERIFYHOST] = value;
-            }
-            else if (key == "CURLOPT_SSL_VERIFYPEER") {
-                optionValues[CURLOPT_SSL_VERIFYPEER] = value;
-            }
-            else if (key == "CURLOPT_SSLCERT") {
-                optionValues[CURLOPT_SSLCERT] = value;
-            }
-            else if (key == "CURLOPT_SSLKEY") {
-                optionValues[CURLOPT_SSLKEY] = value;
-            }
-            else if (key == "CURLOPT_SSLCERTTYPE") {
-                optionValues[CURLOPT_SSLCERTTYPE] = value;
-            }
-            else if (key == "CURLOPT_CAINFO") {
-                optionValues[CURLOPT_CAINFO] = value;
-            }
-            else if (key == "CURLOPT_TIMEOUT") {
-                optionValues[CURLOPT_TIMEOUT] = value;
-            }
-            else if (key == "CURLOPT_TIMEOUT_MS") {
-                optionValues[CURLOPT_TIMEOUT_MS] = value;
-            }
-            else if (key == "CURLOPT_TCP_KEEPALIVE") {
-                optionValues[CURLOPT_TCP_KEEPALIVE] = value;
-            }
-            else if (key == "CURLOPT_TCP_KEEPIDLE") {
-                optionValues[CURLOPT_TCP_KEEPIDLE] = value;
-            }
-#if CURL_AT_LEAST_VERSION(7,25,0)
-            else if (key == "CURLOPT_TCP_KEEPINTVL") {
-                optionValues[CURLOPT_TCP_KEEPINTVL] = value;
-            }
-#endif
-            else if (key == "CURLOPT_CONNECTTIMEOUT") {
-                optionValues[CURLOPT_CONNECTTIMEOUT] = value;
-            }
-            else if (key == "CURLOPT_USERAGENT") {
-                optionValues[CURLOPT_USERAGENT] = value;
-            }
-            else if (key == "CURLOPT_FOLLOWLOCATION") {
-                optionValues[CURLOPT_FOLLOWLOCATION] = value;
-            }
-            else if (key == "CURLOPT_MAXREDIRS") {
-                optionValues[CURLOPT_MAXREDIRS] = value;
-            }
-            else {
-                throw std::runtime_error(std::string("Unsupported CURL option ") + key);
-            }
-
+        else if (option == "CURLOPT_TLSAUTH_USERNAME") {
+            return CURLOPT_TLSAUTH_USERNAME;
         }
-        if (lPos == std::string::npos)
-            offset = options.size();
-        else
-            offset = lPos + 1;
+        else if (option == "CURLOPT_TLSAUTH_PASSWORD") {
+            return CURLOPT_TLSAUTH_PASSWORD;
+        }
+        else if (option == "CURLOPT_TLSAUTH_TYPE") {
+            return CURLOPT_TLSAUTH_TYPE;
+        }
+#endif
+        else if (option == "CURLOPT_SSL_VERIFYHOST") {
+            return CURLOPT_SSL_VERIFYHOST;
+        }
+        else if (option == "CURLOPT_SSL_VERIFYPEER") {
+            return CURLOPT_SSL_VERIFYPEER;
+        }
+        else if (option == "CURLOPT_SSLCERT") {
+            return CURLOPT_SSLCERT;
+        }
+        else if (option == "CURLOPT_SSLKEY") {
+            return CURLOPT_SSLKEY;
+        }
+        else if (option == "CURLOPT_SSLCERTTYPE") {
+            return CURLOPT_SSLCERTTYPE;
+        }
+        else if (option == "CURLOPT_CAINFO") {
+            return CURLOPT_CAINFO;
+        }
+        else if (option == "CURLOPT_TIMEOUT") {
+            return CURLOPT_TIMEOUT;
+        }
+        else if (option == "CURLOPT_TIMEOUT_MS") {
+            return CURLOPT_TIMEOUT_MS;
+        }
+        else if (option == "CURLOPT_TCP_KEEPALIVE") {
+            return CURLOPT_TCP_KEEPALIVE;
+        }
+        else if (option == "CURLOPT_TCP_KEEPIDLE") {
+            return CURLOPT_TCP_KEEPIDLE;
+        }
+#if CURL_AT_LEAST_VERSION(7,25,0)
+        else if (option == "CURLOPT_TCP_KEEPINTVL") {
+            return CURLOPT_TCP_KEEPINTVL;
+        }
+#endif
+        else if (option == "CURLOPT_CONNECTTIMEOUT") {
+            return CURLOPT_CONNECTTIMEOUT;
+        }
+        else if (option == "CURLOPT_USERAGENT") {
+            return CURLOPT_USERAGENT;
+        }
+        else if (option == "CURLOPT_FOLLOWLOCATION") {
+            return CURLOPT_FOLLOWLOCATION;
+        }
+        else if (option == "CURLOPT_MAXREDIRS") {
+            return CURLOPT_MAXREDIRS;
+        }
+        else {
+            std::string sOption(option);
+            throw std::runtime_error(std::string("Unsupported CURL option ") + sOption);
+        }
     }
-    return std::move(optionValues);
-}
 
-void setCurlOptions(CURL* curl, const std::map<long, std::string>& options) 
-{
-    for (const auto& kv : options) {
-        auto option = kv.first;
-        auto value = kv.second;
-        switch (option) {
-        case CURLOPT_PORT:
-            curl_easy_setopt(curl, CURLOPT_PORT, std::stol(value));
-            break;
+    std::string extractResponseStatusText(long http_version, long statusCode, const std::string& headers)
+    {
+        // parse status text from header
+        std::string preStatusText = httpVersionToString(http_version) + " " + std::to_string(statusCode) + " ";
 
-        case CURLOPT_DNS_SERVERS:
-            curl_easy_setopt(curl, CURLOPT_DNS_SERVERS, value.c_str());
-            break;
+        auto start = headers.find(preStatusText);
+        if (start == std::string::npos) return "";
+        auto offset = start + preStatusText.size();
 
-        case CURLOPT_PROXY:
-            curl_easy_setopt(curl, CURLOPT_PROXY, value.c_str());
-            break;
+        auto end = headers.find("\r\n", offset);
+        if (end == std::string::npos) {
+            end = headers.find("\n", offset);
+        }
+        if (end == std::string::npos) return "";
+
+        return headers.substr(offset, end - offset);
+    }
+
+
+    size_t read_callback(char* ptr, size_t size, size_t nmemb, void* userdata)
+    {
+        std::istream* from = reinterpret_cast<std::istream*>(userdata);
+        if (!from)
+            return CURL_READFUNC_ABORT;
+
+        if (from->eof()) return 0;
+
+        const size_t capacity = size * nmemb;
+        from->read(reinterpret_cast<char*>(ptr), capacity);
+
+        return from->gcount();
+    }
+
+    size_t write_data(void* ptr, size_t size, size_t nmemb, void* stream)
+    {
+        std::string data((const char*)ptr, (size_t)size * nmemb);
+        *((std::ostringstream*)stream) << data;
+        return size * nmemb;
+    }
+
+    CURLoptionValues parseCurlOptions(const std::string& options)
+    {
+        CURLoptionValues optionValues;
+        size_t offset = 0;
+        while (offset < options.size()) {
+            size_t lPos = options.find("\r\n", offset);
+            if (lPos == std::string::npos) {
+                lPos = options.find("\n", offset);
+            }
+            std::string line = options.substr(offset, lPos - offset);
+            trim(line);
+            if (!line.empty()) {
+                size_t eqPos = line.find("=");
+                if (eqPos == std::string::npos)
+                    throw std::runtime_error("Invalid options string");
+                std::string key = line.substr(0, eqPos);
+                trim(key);
+                std::transform(key.begin(), key.end(), key.begin(), ::toupper);
+                std::string value = line.substr(eqPos + 1);
+                trim(value);
+
+                auto option = getCURLOptionFromString(key);
+                optionValues[option] = value;
+            }
+            if (lPos == std::string::npos)
+                offset = options.size();
+            else
+                offset = lPos + 1;
+        }
+        return optionValues;
+    }
+
+    void setCurlOptions(CURL* curl, const CURLoptionValues& options)
+    {
+        for (const auto& [option, value] : options) {
+            switch (option) {
+            case CURLOPT_PORT:
+                curl_easy_setopt(curl, CURLOPT_PORT, std::stol(value));
+                break;
+
+            case CURLOPT_DNS_SERVERS:
+                curl_easy_setopt(curl, CURLOPT_DNS_SERVERS, value.c_str());
+                break;
+
+            case CURLOPT_PROXY:
+                curl_easy_setopt(curl, CURLOPT_PROXY, value.c_str());
+                break;
 
 #if CURL_AT_LEAST_VERSION(7,52,0)
-        case CURLOPT_PRE_PROXY:
-            curl_easy_setopt(curl, CURLOPT_PRE_PROXY, value.c_str());
-            break;
+            case CURLOPT_PRE_PROXY:
+                curl_easy_setopt(curl, CURLOPT_PRE_PROXY, value.c_str());
+                break;
 #endif
 
-        case CURLOPT_PROXYPORT:
-            curl_easy_setopt(curl, CURLOPT_PROXYPORT, std::stol(value));
-            break;
+            case CURLOPT_PROXYPORT:
+                curl_easy_setopt(curl, CURLOPT_PROXYPORT, std::stol(value));
+                break;
 
-        case CURLOPT_PROXYUSERPWD:
-            curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, value.c_str());
-            break;
+            case CURLOPT_PROXYUSERPWD:
+                curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, value.c_str());
+                break;
 
-        case CURLOPT_PROXYUSERNAME:
-            curl_easy_setopt(curl, CURLOPT_PROXYUSERNAME, value.c_str());
-            break;
+            case CURLOPT_PROXYUSERNAME:
+                curl_easy_setopt(curl, CURLOPT_PROXYUSERNAME, value.c_str());
+                break;
 
-        case CURLOPT_PROXYPASSWORD:
-            curl_easy_setopt(curl, CURLOPT_PROXYPASSWORD, value.c_str());
-            break;
+            case CURLOPT_PROXYPASSWORD:
+                curl_easy_setopt(curl, CURLOPT_PROXYPASSWORD, value.c_str());
+                break;
 
 #if CURL_AT_LEAST_VERSION(7,52,0)
-        case CURLOPT_PROXY_TLSAUTH_USERNAME:
-            curl_easy_setopt(curl, CURLOPT_PROXY_TLSAUTH_USERNAME, value.c_str());
-            break;
+            case CURLOPT_PROXY_TLSAUTH_USERNAME:
+                curl_easy_setopt(curl, CURLOPT_PROXY_TLSAUTH_USERNAME, value.c_str());
+                break;
 
-        case CURLOPT_PROXY_TLSAUTH_PASSWORD:
-            curl_easy_setopt(curl, CURLOPT_PROXY_TLSAUTH_PASSWORD, value.c_str());
-            break;
+            case CURLOPT_PROXY_TLSAUTH_PASSWORD:
+                curl_easy_setopt(curl, CURLOPT_PROXY_TLSAUTH_PASSWORD, value.c_str());
+                break;
 
-        case CURLOPT_PROXY_TLSAUTH_TYPE:
-            curl_easy_setopt(curl, CURLOPT_PROXY_TLSAUTH_TYPE, value.c_str());
-            break;
+            case CURLOPT_PROXY_TLSAUTH_TYPE:
+                curl_easy_setopt(curl, CURLOPT_PROXY_TLSAUTH_TYPE, value.c_str());
+                break;
 #endif
 
 #if CURL_AT_LEAST_VERSION(7,21,4)
-        case CURLOPT_TLSAUTH_USERNAME:
-            curl_easy_setopt(curl, CURLOPT_TLSAUTH_USERNAME, value.c_str());
-            break;
+            case CURLOPT_TLSAUTH_USERNAME:
+                curl_easy_setopt(curl, CURLOPT_TLSAUTH_USERNAME, value.c_str());
+                break;
 
-        case CURLOPT_TLSAUTH_PASSWORD:
-            curl_easy_setopt(curl, CURLOPT_TLSAUTH_PASSWORD, value.c_str());
-            break;
+            case CURLOPT_TLSAUTH_PASSWORD:
+                curl_easy_setopt(curl, CURLOPT_TLSAUTH_PASSWORD, value.c_str());
+                break;
 
-        case CURLOPT_TLSAUTH_TYPE:
-            curl_easy_setopt(curl, CURLOPT_TLSAUTH_TYPE, value.c_str());
-            break;
+            case CURLOPT_TLSAUTH_TYPE:
+                curl_easy_setopt(curl, CURLOPT_TLSAUTH_TYPE, value.c_str());
+                break;
 #endif
 
-        case CURLOPT_SSL_VERIFYHOST:
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, std::stol(value));
-            break;
+            case CURLOPT_SSL_VERIFYHOST:
+                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, std::stol(value));
+                break;
 
-        case CURLOPT_SSL_VERIFYPEER:
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, std::stol(value));
-            break;
+            case CURLOPT_SSL_VERIFYPEER:
+                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, std::stol(value));
+                break;
 
-        case CURLOPT_SSLCERT:
-            curl_easy_setopt(curl, CURLOPT_SSLCERT, value.c_str());
-            break;
+            case CURLOPT_SSLCERT:
+                curl_easy_setopt(curl, CURLOPT_SSLCERT, value.c_str());
+                break;
 
-        case CURLOPT_SSLKEY:
-            curl_easy_setopt(curl, CURLOPT_SSLKEY, value.c_str());
-            break;
+            case CURLOPT_SSLKEY:
+                curl_easy_setopt(curl, CURLOPT_SSLKEY, value.c_str());
+                break;
 
-        case CURLOPT_SSLCERTTYPE:
-            curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE, value.c_str());
-            break;
+            case CURLOPT_SSLCERTTYPE:
+                curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE, value.c_str());
+                break;
 
-        case CURLOPT_CAINFO:
-            curl_easy_setopt(curl, CURLOPT_CAINFO, value.c_str());
-            break;
+            case CURLOPT_CAINFO:
+                curl_easy_setopt(curl, CURLOPT_CAINFO, value.c_str());
+                break;
 
-        case CURLOPT_TIMEOUT:
-            curl_easy_setopt(curl, CURLOPT_TIMEOUT, std::stol(value));
-            break;
+            case CURLOPT_TIMEOUT:
+                curl_easy_setopt(curl, CURLOPT_TIMEOUT, std::stol(value));
+                break;
 
-        case CURLOPT_TIMEOUT_MS:
-            curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, std::stol(value));
-            break;
+            case CURLOPT_TIMEOUT_MS:
+                curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, std::stol(value));
+                break;
 
-        case CURLOPT_TCP_KEEPALIVE:
-            curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, std::stol(value));
-            break;
+            case CURLOPT_TCP_KEEPALIVE:
+                curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, std::stol(value));
+                break;
 
-        case CURLOPT_TCP_KEEPIDLE:
-            curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, std::stol(value));
-            break;
+            case CURLOPT_TCP_KEEPIDLE:
+                curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, std::stol(value));
+                break;
 
 #if CURL_AT_LEAST_VERSION(7,25,0)
-        case CURLOPT_TCP_KEEPINTVL:
-            curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, std::stol(value));
-            break;
+            case CURLOPT_TCP_KEEPINTVL:
+                curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, std::stol(value));
+                break;
 #endif
 
-        case CURLOPT_CONNECTTIMEOUT:
-            curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, std::stol(value));
-            break;
+            case CURLOPT_CONNECTTIMEOUT:
+                curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, std::stol(value));
+                break;
 
-        case CURLOPT_USERAGENT:
-            curl_easy_setopt(curl, CURLOPT_USERAGENT, value.c_str());
-            break;
+            case CURLOPT_USERAGENT:
+                curl_easy_setopt(curl, CURLOPT_USERAGENT, value.c_str());
+                break;
 
-        case CURLOPT_FOLLOWLOCATION:
-            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, std::stol(value));
-            break;
+            case CURLOPT_FOLLOWLOCATION:
+                curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, std::stol(value));
+                break;
 
-        case CURLOPT_MAXREDIRS:
-            curl_easy_setopt(curl, CURLOPT_MAXREDIRS, std::stol(value));
-            break;
+            case CURLOPT_MAXREDIRS:
+                curl_easy_setopt(curl, CURLOPT_MAXREDIRS, std::stol(value));
+                break;
+            }
+        }
+        // Some default values differ from those accepted in libCurl.
+        if (options.find(CURLOPT_FOLLOWLOCATION) == options.cend()) {
+            // go to the "Location:" specified in the HTTP header
+            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        }
+        if (options.find(CURLOPT_MAXREDIRS) == options.cend()) {
+            curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 50L);
         }
     }
-    // Some default values differ from those accepted in libCurl.
-    if (options.find(CURLOPT_FOLLOWLOCATION) == options.cend()) {
-        // go to the "Location:" specified in the HTTP header
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    }
-    if (options.find(CURLOPT_MAXREDIRS) == options.cend()) {
-        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 50L);
-    }
 }
-
 
 
 /*
@@ -565,12 +595,9 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
         if (in->methodNull) {
             throwException(status, "HTTP_METHOD can not be NULL.");
         }
-        const std::string sHttpMethod(in->method.str, in->method.length);
+        std::string_view svHttpMethod(in->method.str, in->method.length);
 
-        auto httpMethod = getHttpMethod(sHttpMethod);
-        if (httpMethod == HttpMethod::None) {
-            throwException(status, "Unsupported HTTP method %s.", sHttpMethod.c_str());
-        }
+        auto httpMethod = getHttpMethod(svHttpMethod);
 
         if (in->urlNull) {
             throwException(status, "URL can not be NULL.");
@@ -584,8 +611,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
         }
 
         // buffer for storing text errors
-        char curlErrorBuffer[CURL_ERROR_SIZE];
-        memset(curlErrorBuffer, 0, CURL_ERROR_SIZE);
+        char curlErrorBuffer[CURL_ERROR_SIZE] = { '\0' };
         curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlErrorBuffer);
 
         // set url
@@ -617,7 +643,11 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
             curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "TRACE");
             break;
         default:
-            throwException(status, "HTTP method %s in not supported.", sHttpMethod.c_str());
+        {
+            std::string sHttpMethod(svHttpMethod);
+            throwException(status, "Unsupported HTTP method %s.", sHttpMethod.c_str());
+            break;
+        }
         }
         
         if (!in->optionsNull) {
@@ -765,7 +795,10 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
             auto statusText = extractResponseStatusText(m_http_version, out->statusCode, headers);
             out->statusTextNull = statusText.empty();
             if (!out->statusTextNull) {
-                out->statusText.length = std::min<short>(statusText.size(), 1024);
+                if (statusText.size() > 1024) {
+                    throwException(status, "The STATUS_TEXT value is too long.");
+                }
+                out->statusText.length = static_cast<USHORT>(std::min<size_t>(statusText.size(), 1024));
                 statusText.copy(out->statusText.str, out->statusText.length);
             }
 
@@ -781,14 +814,13 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
 
             size_t str_len = headers.length();
             size_t offset = 0;
-            std::vector<char> vBuffer(MAX_SEGMENT_SIZE + 1);
+            std::vector<char> vBuffer(MAX_SEGMENT_SIZE);
             {
                 char* buffer = vBuffer.data();
                 while (str_len > 0) {
-                    const auto len = std::min<unsigned int>(str_len, MAX_SEGMENT_SIZE);
-                    memset(buffer, 0, MAX_SEGMENT_SIZE + 1);
+                    const auto len = std::min<size_t>(str_len, MAX_SEGMENT_SIZE);
                     memcpy(buffer, headers.data() + offset, len);
-                    headersBlob->putSegment(status, len, buffer);
+                    headersBlob->putSegment(status, static_cast<unsigned int>(len), buffer);
                     offset += len;
                     str_len -= len;
                 }
@@ -807,20 +839,18 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                 isc_bpb_storage, 1, isc_bpb_storage_temp
             };
 
-            Firebird::AutoRelease<Firebird::IBlob> responseBodyBlob(
-                m_att->createBlob(status, m_tra, &out->body, sizeof(bpb), bpb)
-            );
+            Firebird::AutoRelease<Firebird::IBlob> responseBodyBlob =
+                m_att->createBlob(status, m_tra, &out->body, sizeof(bpb), bpb);
 
             size_t str_len = response.length();
             size_t offset = 0;
-            std::vector<char> vBuffer(MAX_SEGMENT_SIZE + 1);
+            std::vector<char> vBuffer(MAX_SEGMENT_SIZE);
             {
                 char* buffer = vBuffer.data();
                 while (str_len > 0) {
-                    const auto len = std::min<unsigned int>(str_len, MAX_SEGMENT_SIZE);
-                    memset(buffer, 0, MAX_SEGMENT_SIZE + 1);
+                    const auto len = std::min<size_t>(str_len, MAX_SEGMENT_SIZE);
                     memcpy(buffer, response.data() + offset, len);
-                    responseBodyBlob->putSegment(status, len, buffer);
+                    responseBodyBlob->putSegment(status, static_cast<unsigned int>(len), buffer);
                     offset += len;
                     str_len -= len;
                 }
@@ -830,7 +860,11 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
         }
         // contentType
         if (!out->contentTypeNull) {
-            out->contentType.length = std::min<short>(m_resonseContentType.size(), 1024);
+            if (m_resonseContentType.size() > 1024) {
+                throwException(status, "The CONTENT_TYPE value is too long.");
+            }
+
+            out->contentType.length = static_cast<USHORT>(std::min<size_t>(m_resonseContentType.size(), 1024));
             m_resonseContentType.copy(out->contentType.str, out->contentType.length);
         }
 
@@ -874,12 +908,13 @@ FB_UDR_BEGIN_FUNCTION(urlEncode)
             throwException(status, "Can't initialize CURL.");
         }
 
-        char* output = curl_easy_escape(curl, in->str.str, in->str.length);
-        if (output) {
-            const std::string str(output);
-            curl_free(output);
-
-            out->str.length = std::min<short>(str.size(), 4096);
+        AutoCurlFree<char> output = curl_easy_escape(curl, in->str.str, in->str.length);
+        if (output.hasData()) {
+            const std::string_view str(output);
+            if (str.size() > 32765) {
+                throwException(status, "The URL encode value is too long.");
+            }
+            out->str.length = static_cast<USHORT>(std::min<size_t>(str.size(), 32765));
             str.copy(out->str.str, out->str.length);
         }
 
@@ -922,12 +957,13 @@ FB_UDR_BEGIN_FUNCTION(urlDecode)
         }
 
         int outLength = 0;
-        char* output = curl_easy_unescape(curl, in->str.str, in->str.length, &outLength);
-        if (output) {
-            const std::string str(output, outLength);
-            curl_free(output);
-
-            out->str.length = std::min<short>(str.size(), 32765);
+        AutoCurlFree<char> output = curl_easy_unescape(curl, in->str.str, in->str.length, &outLength);
+        if (output.hasData()) {
+            std::string_view str(output, outLength);
+            if (str.size() > 32765) {
+                throwException(status, "The URL decode value is too long.");
+            }
+            out->str.length = static_cast<USHORT>(std::min<size_t>(str.size(), 32765));
             str.copy(out->str.str, out->str.length);
         }
 
@@ -995,7 +1031,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sScheme.size() > 256) {
                         throwException(status, "The SCHEME part of the URL is too long.");
                     }
-                    out->scheme.length = std::min<short>(sScheme.size(), 256);
+                    out->scheme.length = static_cast<USHORT>(std::min<size_t>(sScheme.size(), 256));
                     sScheme.copy(out->scheme.str, out->scheme.length);
                 }
                 else {
@@ -1021,7 +1057,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sUser.size() > 256) {
                         throwException(status, "The USER part of the URL is too long.");
                     }
-                    out->user.length = std::min<short>(sUser.size(), 256);
+                    out->user.length = static_cast<USHORT>(std::min<size_t>(sUser.size(), 256));
                     sUser.copy(out->user.str, out->user.length);
                 }
                 else {
@@ -1047,7 +1083,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sPassword.size() > 256) {
                         throwException(status, "The PASSWORD part of the URL is too long.");
                     }
-                    out->password.length = std::min<short>(sPassword.size(), 256);
+                    out->password.length = static_cast<USHORT>(std::min<size_t>(sPassword.size(), 256));
                     sPassword.copy(out->password.str, out->password.length);
                 }
                 else {
@@ -1073,7 +1109,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sHost.size() > 1024) {
                         throwException(status, "The HOST part of the URL is too long.");
                     }
-                    out->host.length = std::min<short>(sHost.size(), 1024);
+                    out->host.length = static_cast<USHORT>(std::min<size_t>(sHost.size(), 1024));
                     sHost.copy(out->host.str, out->host.length);
                 }
                 else {
@@ -1132,7 +1168,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sPath.size() > 32765) {
                         throwException(status, "The PATH part of the URL is too long.");
                     }
-                    out->path.length = std::min<short>(sPath.size(), 32765);
+                    out->path.length = static_cast<USHORT>(std::min<size_t>(sPath.size(), 32765));
                     sPath.copy(out->path.str, out->path.length);
                 }
                 else {
@@ -1155,7 +1191,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sQuery.size() > 32765) {
                         throwException(status, "The QUERY part of the URL is too long.");
                     }
-                    out->query.length = std::min<short>(sQuery.size(), 32765);
+                    out->query.length = static_cast<USHORT>(std::min<size_t>(sQuery.size(), 32765));
                     sQuery.copy(out->query.str, out->query.length);
                 }
                 else {
@@ -1181,7 +1217,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sFragment.size() > 32765) {
                         throwException(status, "The FRAGMENT part of the URL is too long.");
                     }
-                    out->fragment.length = std::min<short>(sFragment.size(), 32765);
+                    out->fragment.length = static_cast<USHORT>(std::min<size_t>(sFragment.size(), 32765));
                     sFragment.copy(out->fragment.str, out->fragment.length);
                 }
                 else {
@@ -1335,7 +1371,7 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
             if (sUrl.size() > 32765) {
                 throwException(status, "The URL is too long.");
             }
-            out->url.length = std::min<short>(sUrl.size(), 32765);
+            out->url.length = static_cast<USHORT>(std::min<size_t>(sUrl.size(), 32765));
             sUrl.copy(out->url.str, out->url.length);
         } 
         else {
@@ -1407,7 +1443,7 @@ FB_UDR_BEGIN_FUNCTION(urlAppendQuery)
             if (sUrl.size() > 32765) {
                 throwException(status, "The URL is too long.");
             }
-            out->url.length = std::min<short>(sUrl.size(), 32765);
+            out->url.length = static_cast<USHORT>(std::min<size_t>(sUrl.size(), 32765));
             sUrl.copy(out->url.str, out->url.length);
         }
         else {
@@ -1486,7 +1522,7 @@ FB_UDR_BEGIN_FUNCTION(appendQuery)
                 if (sQuery.size() > 32765) {
                     throwException(status, "The QUERY part of the URL is too long.");
                 }
-                out->query.length = std::min<short>(sQuery.size(), 32765);
+                out->query.length = static_cast<USHORT>(std::min<size_t>(sQuery.size(), 32765));
                 sQuery.copy(out->query.str, out->query.length);
             }
             else {
@@ -1546,7 +1582,7 @@ FB_UDR_BEGIN_PROCEDURE(parseHeaders)
             auto buffer = vBuffer.data();
             while (!eof) {
                 unsigned int l = 0;
-                switch (headersBlob->getSegment(status, MAX_SEGMENT_SIZE, buffer, &l))
+                switch (headersBlob->getSegment(status, static_cast<unsigned int>(MAX_SEGMENT_SIZE), buffer, &l))
                 {
                 case Firebird::IStatus::RESULT_OK:
                 case Firebird::IStatus::RESULT_SEGMENT:
@@ -1579,8 +1615,12 @@ FB_UDR_BEGIN_PROCEDURE(parseHeaders)
                 trim(line);
             }
 
+            if (line.size() > 1024) {
+                throwException(status, "The Header line is too long.");
+            }
+
             out->headerLineNull = FB_FALSE;
-            out->headerLine.length = std::min<short>(line.size(), 32765);
+            out->headerLine.length = static_cast<USHORT>(std::min<size_t>(line.size(), 32765));
             line.copy(out->headerLine.str, out->headerLine.length);
 
             auto colonPos = line.find(":");
@@ -1592,11 +1632,17 @@ FB_UDR_BEGIN_PROCEDURE(parseHeaders)
                 std::string value = line.substr(colonPos + 1);
 
                 trim(name);             
-                out->headerName.length = std::min<short>(name.size(), 1024);
+                if (name.size() > 1024) {
+                    throwException(status, "The Header name is too long.");
+                }
+                out->headerName.length = static_cast<USHORT>(std::min<size_t>(name.size(), 1024));
                 name.copy(out->headerName.str, out->headerName.length);
 
                 trim(value);
-                out->headerValue.length = std::min<short>(value.size(), 32765);
+                if (value.size() > 32765) {
+                    throwException(status, "The Header value is too long.");
+                }
+                out->headerValue.length = static_cast<USHORT>(std::min<size_t>(value.size(), 32765));
                 value.copy(out->headerValue.str, out->headerValue.length);
             } 
             else {
@@ -1653,7 +1699,7 @@ FB_UDR_BEGIN_FUNCTION(getHeaderValue)
         auto buffer = vBuffer.data();
         while (!eof) {
             unsigned int l = 0;
-            switch (headersBlob->getSegment(status, MAX_SEGMENT_SIZE, buffer, &l))
+            switch (headersBlob->getSegment(status, static_cast<unsigned int>(MAX_SEGMENT_SIZE), buffer, &l))
             {
                 case Firebird::IStatus::RESULT_OK:
                 case Firebird::IStatus::RESULT_SEGMENT:
@@ -1684,9 +1730,11 @@ FB_UDR_BEGIN_FUNCTION(getHeaderValue)
                 if (name == headerName) {
                     std::string value = line.substr(colonPos + 1);
                     trim(value);
-
+                    if (value.size() > 32765) {
+                        throwException(status, "The Header value is too long.");
+                    }
                     out->headerValueNull = FB_FALSE;
-                    out->headerValue.length = std::min<short>(value.size(), 32765);
+                    out->headerValue.length = static_cast<USHORT>(std::min<size_t>(value.size(), 32765));
                     value.copy(out->headerValue.str, out->headerValue.length);
 
                     break;
