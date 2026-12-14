@@ -120,7 +120,6 @@ def test_parse_headers_null_and_empty(con):
     assert rows(con, "select header_line from http_utils.parse_headers(?)", ("\r\n\r\n\n",)) == []
 
 
-@pytest.mark.xfail(strict=True, reason="F4: a header line longer than 1024 bytes is rejected (phase 2)")
 def test_parse_headers_long_line(con):
     value = "v" * 3000
     assert rows(con, "select header_name, header_value from http_utils.parse_headers(?)",

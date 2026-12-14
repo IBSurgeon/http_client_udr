@@ -3,6 +3,7 @@
 The autouse fixture `server_alive` fails a test when the Firebird process was replaced.
 """
 import threading
+import time
 
 import pytest
 from firebird.driver import DatabaseError
@@ -51,12 +52,98 @@ def test_percent_sequences_in_headers_are_sent_unchanged(con, base_url):
     "CURLOPT_NO_SUCH_OPTION=1",
     "CURLOPT_TIMEOUT=abc",
     "CURLOPT_TIMEOUT=",
+    "CURLOPT_TIMEOUT=1abc",
+    "CURLOPT_TIMEOUT=1.5",
+    "CURLOPT_FOLLOWLOCATION=yes",
+    "CURLOPT_MAXFILESIZE_LARGE=-1",
+    "CURLOPT_MAXFILESIZE_LARGE=10k",
+    "CURLOPT_PROTOCOLS_STR=",
+    "CURLOPT_PROTOCOLS_STR=no-such-protocol",
     "CURLOPT_PORT=99999999999999999999999999",
     "=",
     "===",
 ])
 def test_bad_options_give_error(con, base_url, options):
     expect_error(con, "GET", base_url + "/echo", options=options)
+
+
+def test_options_with_mixed_line_ends(con, base_url):
+    r = http(con, "GET", base_url + "/echo",
+             options="CURLOPT_TIMEOUT=20\nCURLOPT_USERAGENT=mixed/1\r\nCURLOPT_MAXREDIRS=3\r\n")
+    assert r.json()["headers"]["user-agent"] == "mixed/1"
+
+
+# ------------------------------------------------------------------ protocols
+@pytest.mark.parametrize("url", [
+    "file:///etc/hostname",
+    "FILE:///etc/hostname",
+    "ftp://127.0.0.1/x",
+    "dict://127.0.0.1:1/x",
+    "gopher://127.0.0.1:1/x",
+])
+def test_only_http_and_https_by_default(con, url):
+    message = expect_error(con, "GET", url)
+    assert "rotocol" in message
+    assert "rotocol" in expect_error(con, "GET", url, options="CURLOPT_TIMEOUT=5")
+
+
+def test_other_protocol_can_be_enabled_by_option(con):
+    r = http(con, "GET", "file:///etc/hostname", options="CURLOPT_PROTOCOLS_STR=http, https, FILE")
+    assert r.body
+
+
+def test_redirect_to_other_protocol_is_refused(con, base_url):
+    url = base_url + "/redirect-to?url=file:///etc/hostname"
+    expect_error(con, "GET", url)
+    # the list for redirects is separate: it stays http,https
+    expect_error(con, "GET", url, options="CURLOPT_PROTOCOLS_STR=http,https,file")
+
+
+# ------------------------------------------------------------------ size limit
+def test_max_file_size_known_length(con, base_url):
+    expect_error(con, "GET", base_url + "/big?mb=1", options="CURLOPT_MAXFILESIZE_LARGE=1000")
+
+
+def test_max_file_size_unknown_length(con, base_url):
+    expect_error(con, "GET", base_url + "/chunked?n=10&size=1000", options="CURLOPT_MAXFILESIZE_LARGE=2500")
+
+
+def test_max_file_size_permits_smaller_body(con, base_url):
+    r = http(con, "GET", base_url + "/chunked?n=10&size=1000", options="CURLOPT_MAXFILESIZE_LARGE=10000")
+    assert len(r.body) == 10000
+
+
+# ------------------------------------------------------------------ cancel
+def test_cancel_stops_a_waiting_request(con, base_url):
+    """DELETE FROM MON$STATEMENTS must stop a request that waits for a slow HTTP server."""
+    result = {}
+    worker_con = fb_connect()
+    attachment_id = scalar(worker_con, "select current_connection from rdb$database")
+    worker_con.commit()
+
+    def worker():
+        started = time.time()
+        try:
+            http(worker_con, "GET", base_url + "/slow?ms=20000")
+            result["error"] = None
+        except Exception as e:  # noqa: BLE001
+            result["error"] = str(e)
+        result["seconds"] = time.time() - started
+
+    t = threading.Thread(target=worker)
+    t.start()
+    time.sleep(1.5)
+    cur = con.cursor()
+    cur.execute("delete from mon$statements where mon$attachment_id = ?", (attachment_id,))
+    con.commit()
+    t.join(30)
+    try:
+        worker_con.close()
+    except Exception:  # noqa: BLE001
+        pass
+    assert not t.is_alive()
+    assert result["error"] is not None
+    assert result["seconds"] < 8, result
 
 
 def test_empty_options_are_accepted(con, base_url):

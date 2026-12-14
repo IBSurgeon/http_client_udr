@@ -9,6 +9,8 @@ Connection settings come from the environment:
 import json
 import os
 import socket
+import subprocess
+import sys
 import time
 
 import pytest
@@ -52,6 +54,15 @@ def rss_kb(pid):
     with open("/proc/%d/status" % pid) as f:
         for line in f:
             if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    return 0
+
+
+def peak_rss_kb(pid):
+    """The highest resident memory of the process since its start."""
+    with open("/proc/%d/status" % pid) as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
                 return int(line.split()[1])
     return 0
 
@@ -115,9 +126,19 @@ def scalar(con, sql, params=()):
 
 @pytest.fixture(scope="session")
 def base_url():
-    server, url = httpserver.start()
+    """Start the test HTTP server in a separate process.
+
+    It must not be a thread of the test process. The Firebird client library holds a lock
+    during a call. When the garbage collector releases a driver object in the HTTP thread,
+    that thread waits for this lock, the UDR waits for the HTTP answer: nothing moves.
+    """
+    proc = subprocess.Popen([sys.executable, httpserver.__file__, "0"],
+                            stdout=subprocess.PIPE, text=True)
+    url = proc.stdout.readline().strip()
+    assert url.startswith("http://"), url
     yield url
-    server.shutdown()
+    proc.kill()
+    proc.wait()
 
 
 @pytest.fixture(scope="session")

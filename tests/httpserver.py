@@ -9,6 +9,7 @@ import http.server
 import json
 import socket
 import struct
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -92,6 +93,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             target = "/echo" if hops <= 1 else "/redirect/%d" % (hops - 1)
             code = int(query.get("code", 302))
             return self._send(code, b"go", headers=[("Location", target), ("X-Hop", str(hops))])
+
+        if path == "/redirect-to":
+            return self._send(302, b"go", headers=[("Location", query.get("url", "/echo"))])
 
         if path == "/redirect-loop":
             return self._send(302, b"go", headers=[("Location", "/redirect-loop")])
@@ -179,6 +183,7 @@ def start(host="127.0.0.1", port=0):
 
 
 if __name__ == "__main__":
-    srv, base = start(port=8765)
-    print("listening on", base)
+    # httpserver.py [port]; port 0 takes a free port. The first output line is the base URL.
+    srv, base = start(port=int(sys.argv[1]) if len(sys.argv) > 1 else 8765)
+    print(base, flush=True)
     threading.Event().wait()

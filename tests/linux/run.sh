@@ -89,7 +89,7 @@ echo "== tests =="
 cd "$SRC/tests"
 FB_TEST_DSN="localhost:$DB" FB_TEST_USER=SYSDBA FB_TEST_PASSWORD="$PW" \
 FB_CLIENT_LIBRARY="$FB/lib/libfbclient.so" \
-    python3 -m pytest -p no:cacheprovider "$@"
+    timeout "${TEST_TIMEOUT:-2400}" python3 -m pytest -p no:cacheprovider "$@"
 rc=$?
 
 stop_server

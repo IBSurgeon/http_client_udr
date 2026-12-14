@@ -14,7 +14,7 @@ import os
 
 import pytest
 
-from conftest import fb_connect, fd_count, rss_kb, server_pid
+from conftest import fb_connect, fd_count, peak_rss_kb, rss_kb, server_pid
 
 ROUNDS = int(os.environ.get("LEAK_ROUNDS", "12"))
 LIMIT_KB = int(os.environ.get("LEAK_LIMIT_KB", "6000"))
@@ -211,3 +211,28 @@ def test_no_growth(name, base_url, closed_port_url, record_property):
     assert server_pid() == pid, "server restarted during the leak test"
     assert fds[-1] - fds[warm] <= 4, "file descriptors grow: %s" % fds
     assert growth < LIMIT_KB, "memory grows: %s kB per round" % rss
+
+
+def test_big_response_does_not_stay_in_memory(base_url, record_property):
+    """The response body goes directly into the BLOB: the peak memory must not follow its size."""
+    size_mb = int(os.environ.get("BIG_RESPONSE_MB", "256"))
+    pid = server_pid()
+    con = fb_connect()
+    try:
+        cur = con.cursor()
+        cur.execute("select 1 from http_utils.http_request('GET', ?, null, null, null, null)",
+                    (base_url + "/big?mb=1",))
+        cur.fetchall()
+        con.commit()
+        before = peak_rss_kb(pid)
+        cur.execute("select octet_length(response_body) from http_utils.http_request("
+                    "'GET', ?, null, null, null, null)", (base_url + "/big?mb=%d" % size_mb,))
+        assert cur.fetchone()[0] == size_mb * 1024 * 1024
+        con.commit()
+    finally:
+        con.close()
+    growth = peak_rss_kb(pid) - before
+    record_property("peak_growth_kb", growth)
+    print("big response %d MB: peak memory growth %d kB" % (size_mb, growth))
+    # the old code kept two copies of the body: more than 2 * size_mb
+    assert growth < size_mb * 1024 * 0.6

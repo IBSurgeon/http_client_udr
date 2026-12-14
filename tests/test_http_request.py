@@ -7,10 +7,6 @@ import pytest
 
 from conftest import blob, http, scalar
 
-BODY_METHODS_BROKEN = pytest.mark.xfail(
-    strict=True, reason="F1: request body is not sent for this method (phase 2)")
-
-
 def test_get(con, base_url):
     r = http(con, "GET", base_url + "/echo?a=1&b=2")
     assert r.status_code == 200
@@ -83,23 +79,61 @@ def test_post_without_body(con, base_url):
     assert r.json()["body_len"] == 0
 
 
-@pytest.mark.xfail(strict=True, reason="F3: POST is sent chunked, without Content-Length (phase 2)")
 def test_post_sends_content_length(con, base_url):
     r = http(con, "POST", base_url + "/echo", b"12345", "text/plain")
-    assert r.json()["headers"].get("content-length") == "5"
+    sent = r.json()["headers"]
+    assert sent.get("content-length") == "5"
+    assert "transfer-encoding" not in sent
 
 
-@pytest.mark.parametrize("method", [
-    pytest.param("PUT", marks=BODY_METHODS_BROKEN),
-    pytest.param("PATCH", marks=BODY_METHODS_BROKEN),
-    pytest.param("DELETE", marks=BODY_METHODS_BROKEN),
-])
+def test_post_without_body_sends_zero_length(con, base_url):
+    r = http(con, "POST", base_url + "/echo")
+    assert r.json()["headers"].get("content-length") == "0"
+    assert r.json()["body_len"] == 0
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE", "OPTIONS"])
 def test_body_for_other_methods(con, base_url, method):
     data = b'{"k": "v"}'
     r = http(con, method, base_url + "/echo", data, "application/json")
     info = r.json()
     assert info["method"] == method
     assert base64.b64decode(info["body_b64"]) == data
+    assert info["headers"]["content-length"] == str(len(data))
+    assert info["headers"]["content-type"] == "application/json"
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+def test_body_without_type_has_no_default_content_type(con, base_url, method):
+    info = http(con, method, base_url + "/echo", b"abc").json()
+    assert info["body_len"] == 3
+    assert "content-type" not in info["headers"]
+
+
+def test_content_type_from_headers_is_sent_with_put(con, base_url):
+    info = http(con, "PUT", base_url + "/echo", b"abc", headers="Content-Type: text/x-test").json()
+    assert info["headers"]["content-type"] == "text/x-test"
+
+
+def test_put_large_binary_body(con, base_url):
+    data = bytes(range(256)) * 2000
+    info = http(con, "PUT", base_url + "/echo", data, "application/octet-stream").json()
+    assert info["body_len"] == len(data)
+    assert info["body_sha256"] == hashlib.sha256(data).hexdigest()
+
+
+def test_post_body_is_sent_again_after_redirect_307(con, base_url):
+    info = http(con, "POST", base_url + "/redirect/1?code=307", b"again", "text/plain").json()
+    assert info["method"] == "POST"
+    assert base64.b64decode(info["body_b64"]) == b"again"
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "TRACE"])
+def test_body_is_not_sent_for_methods_without_body(con, base_url, method):
+    r = http(con, method, base_url + "/echo", b"ignored")
+    assert r.status_code == 200
+    if method != "HEAD":
+        assert r.json()["body_len"] == 0
 
 
 @pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE", "OPTIONS"])
@@ -121,7 +155,6 @@ def test_headers_crlf(con, base_url):
     assert (sent["x-one"], sent["x-two"]) == ("1", "2")
 
 
-@pytest.mark.xfail(strict=True, reason="F2: the last header without a line end is lost (phase 2)")
 def test_last_header_without_newline(con, base_url):
     r = http(con, "GET", base_url + "/echo", headers="X-One: 1\nX-Last: last")
     assert r.json()["headers"].get("x-last") == "last"
@@ -138,8 +171,6 @@ def test_options_are_case_insensitive_and_trimmed(con, base_url):
     assert r.json()["headers"]["user-agent"] == "abc"
 
 
-@pytest.mark.xfail(strict=True, reason="F9: without OPTIONS the documented default "
-                                       "CURLOPT_FOLLOWLOCATION=1 is not applied (phase 2)")
 def test_redirect_followed_without_options(con, base_url):
     assert http(con, "GET", base_url + "/redirect/3").status_code == 200
 
