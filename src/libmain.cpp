@@ -33,6 +33,11 @@
 #include <algorithm>
 #include <sstream>
 #include <cstdarg>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <stdexcept>
 #include <curl/curl.h>
 
 // for old curl versions
@@ -150,7 +155,35 @@ namespace {
         }
     };
 
+    // Throws an error with a plain text. The text is never used as a format string.
     [[noreturn]]
+    void throwError(Firebird::ThrowStatusWrapper* const status, const char* message)
+    {
+        std::string text(message ? message : "");
+        if (text.size() >= BUFFER_LARGE) {
+            text.resize(BUFFER_LARGE - 1);
+        }
+
+        ISC_STATUS statusVector[] = {
+            isc_arg_gds, isc_random,
+            isc_arg_string, (ISC_STATUS)text.c_str(),
+            isc_arg_end
+        };
+        throw Firebird::FbException(status, statusVector);
+    }
+
+    [[noreturn]]
+    void throwError(Firebird::ThrowStatusWrapper* const status, const std::string& message)
+    {
+        throwError(status, message.c_str());
+    }
+
+    // Throws an error with a printf-like format.
+    // The format must be a string literal. For any other text use throwError().
+    [[noreturn]]
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
     void throwException(Firebird::ThrowStatusWrapper* const status, const char* message, ...)
     {
         std::vector<char> buffer(BUFFER_LARGE);
@@ -160,12 +193,52 @@ namespace {
         vsnprintf(buffer.data(), BUFFER_LARGE, message, ptr);
         va_end(ptr);
 
-        ISC_STATUS statusVector[] = {
-            isc_arg_gds, isc_random,
-            isc_arg_string, (ISC_STATUS)buffer.data(),
-            isc_arg_end
-        };
-        throw Firebird::FbException(status, statusVector);
+        throwError(status, buffer.data());
+    }
+
+    // upper case for ASCII letters; bytes >= 0x80 are safe
+    inline void toUpperAscii(std::string& s)
+    {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::toupper(ch));
+            });
+    }
+
+    // libcurl needs one global initialisation. The implicit initialisation in
+    // curl_easy_init() is not thread-safe in libcurl before 7.84.0.
+    // It is not done in a static initializer: that is not permitted in DllMain on Windows.
+    void initCurl(Firebird::ThrowStatusWrapper* const status)
+    {
+        static std::once_flag once;
+        static CURLcode result = CURLE_FAILED_INIT;
+        std::call_once(once, []() { result = curl_global_init(CURL_GLOBAL_DEFAULT); });
+        if (result != CURLE_OK) {
+            throwError(status, "Can't initialize CURL.");
+        }
+    }
+
+    // Adds one header line to the list. The list stays valid if there is no memory.
+    void appendHeader(Firebird::ThrowStatusWrapper* const status, AutoCurlHeadersFree<curl_slist>& list,
+        const std::string& header)
+    {
+        curl_slist* const head = curl_slist_append(list, header.c_str());
+        if (!head) {
+            throwError(status, "Can't add an HTTP header: out of memory.");
+        }
+        list.release(); // the old head is a part of the new list
+        list.reset(head);
+    }
+
+    // Closes the BLOB and gives up the reference.
+    // A UDR gets its interfaces from the client layer of the server (yvalve). There a successful
+    // close() releases the interface itself, with the old API and with the new API
+    // (Firebird 3, 4 and 5; checked in the Firebird 5.0 source, YBlob::close()).
+    // Thus after close() the pointer is only forgotten. A call of release() here is a double release.
+    // If close() fails it throws, the interface is still ours, and AutoRelease releases it.
+    void closeBlob(Firebird::ThrowStatusWrapper* const status, Firebird::AutoRelease<Firebird::IBlob>& blob)
+    {
+        blob->close(status);
+        blob.release(); // AutoImpl::release() only forgets the pointer
     }
 
     enum class HttpMethod {
@@ -354,25 +427,44 @@ namespace {
     }
 
 
-    size_t read_callback(char* ptr, size_t size, size_t nmemb, void* userdata)
+    // The callbacks are called from C code of libcurl: no exception may leave them.
+    size_t read_callback(char* ptr, size_t size, size_t nmemb, void* userdata) noexcept
     {
-        std::istream* from = reinterpret_cast<std::istream*>(userdata);
-        if (!from)
+        try {
+            std::istream* from = static_cast<std::istream*>(userdata);
+            if (!from)
+                return CURL_READFUNC_ABORT;
+
+            if (from->eof()) return 0;
+
+            const size_t capacity = size * nmemb;
+            from->read(ptr, static_cast<std::streamsize>(capacity));
+            if (from->bad())
+                return CURL_READFUNC_ABORT;
+
+            return static_cast<size_t>(from->gcount());
+        }
+        catch (...) {
             return CURL_READFUNC_ABORT;
-
-        if (from->eof()) return 0;
-
-        const size_t capacity = size * nmemb;
-        from->read(reinterpret_cast<char*>(ptr), capacity);
-
-        return from->gcount();
+        }
     }
 
-    size_t write_data(void* ptr, size_t size, size_t nmemb, void* stream)
+    size_t write_data(void* ptr, size_t size, size_t nmemb, void* stream) noexcept
     {
-        std::string data((const char*)ptr, (size_t)size * nmemb);
-        *((std::ostringstream*)stream) << data;
-        return size * nmemb;
+        const size_t total = size * nmemb;
+        // any value that is not equal to `total` tells libcurl to stop with an error
+        const size_t failure = (total == 0) ? 1 : 0;
+        try {
+            std::ostringstream* to = static_cast<std::ostringstream*>(stream);
+            if (!to)
+                return failure;
+
+            to->write(static_cast<const char*>(ptr), static_cast<std::streamsize>(total));
+            return to->good() ? total : failure;
+        }
+        catch (...) {
+            return failure;
+        }
     }
 
     CURLoptionValues parseCurlOptions(const std::string& options)
@@ -392,7 +484,7 @@ namespace {
                     throw std::runtime_error("Invalid options string");
                 std::string key = line.substr(0, eqPos);
                 trim(key);
-                std::transform(key.begin(), key.end(), key.begin(), ::toupper);
+                toUpperAscii(key);
                 std::string value = line.substr(eqPos + 1);
                 trim(value);
 
@@ -534,6 +626,10 @@ namespace {
             case CURLOPT_MAXREDIRS:
                 curl_easy_setopt(curl, CURLOPT_MAXREDIRS, std::stol(value));
                 break;
+
+            default:
+                // parseCurlOptions() accepts only the options listed above
+                break;
             }
         }
         // Some default values differ from those accepted in libCurl.
@@ -589,6 +685,13 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
 
     FB_UDR_EXECUTE_PROCEDURE
     {
+        // every output field has a defined state on every path
+        out->statusCodeNull = FB_TRUE;
+        out->statusTextNull = FB_TRUE;
+        out->contentTypeNull = FB_TRUE;
+        out->bodyNull = FB_TRUE;
+        out->headersNull = FB_TRUE;
+
         m_att.reset(context->getAttachment(status));
         m_tra.reset(context->getTransaction(status));
 
@@ -604,6 +707,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
         }
         const std::string url(in->url.str, in->url.length);
 
+        initCurl(status);
         AutoCurlCleanup<CURL> curl(curl_easy_init());
 
         if (!curl) {
@@ -613,6 +717,8 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
         // buffer for storing text errors
         char curlErrorBuffer[CURL_ERROR_SIZE] = { '\0' };
         curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlErrorBuffer);
+        // libcurl must not use signals: the server process has many threads
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
         // set url
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
@@ -655,24 +761,18 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
             try {
                 setCurlOptions(curl, parseCurlOptions(curlOptions));
             }
-            catch (const std::runtime_error &e) {
-                throwException(status, e.what());
-            }
-            catch (const std::invalid_argument& e) {
-                throwException(status, e.what());
-            }
-            catch (const std::out_of_range& e) {
-                throwException(status, e.what());
+            catch (const std::exception& e) {
+                throwError(status, e.what());
             }
         }
 
         // collecting headers
-        struct curl_slist* headers = nullptr;
+        AutoCurlHeadersFree<curl_slist> headers;
         // content-type
         if (!in->contentTypeNull) {
             std::string contentType(in->contentType.str, in->contentType.length);
             contentType = std::string("Content-Type: ") + contentType;
-            headers = curl_slist_append(headers, contentType.c_str());
+            appendHeader(status, headers, contentType);
         }
         // other headers
         if (!in->headersNull) {
@@ -681,19 +781,14 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
             while ((pos = sHeaders.find_first_of("\r\n", prev)) != std::string::npos)
             {
                 if (pos > prev) {
-                    std::string header = sHeaders.substr(prev, pos - prev);
-                    if (!header.empty()) {
-                        headers = curl_slist_append(headers, header.c_str());
-                    }
+                    appendHeader(status, headers, sHeaders.substr(prev, pos - prev));
                 }
                 prev = pos + 1;
             }
         }
-        // auto-delete headers
-        AutoCurlHeadersFree<curl_slist> autoHeaders(headers);
         // set headers
-        if (headers) {
-            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        if (headers.hasData()) {
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, static_cast<curl_slist*>(headers));
         }
 
         std::stringstream requestBody{};
@@ -711,17 +806,19 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                     requestBody.write(buffer, l);
                     break;
                 default:
-                    bodyBlob->close(status);
-                    bodyBlob.release();
+                    closeBlob(status, bodyBlob);
                     eof = true;
                     break;
                 }
             }
             // set beginning of stream
             requestBody.seekg(0, std::ios::beg);
-            
-            curl_easy_setopt(curl, CURLOPT_READDATA, &requestBody);
-            curl_easy_setopt(curl, CURLOPT_READFUNCTION, read_callback);
+        }
+        // The read callback is always ours: the default one reads stdin of the server process.
+        curl_easy_setopt(curl, CURLOPT_READDATA, static_cast<std::istream*>(&requestBody));
+        curl_easy_setopt(curl, CURLOPT_READFUNCTION, read_callback);
+        if (in->bodyNull && httpMethod == HttpMethod::Post) {
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0L);
         }
 
         // function called by cURL to record received headers 
@@ -736,10 +833,17 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
         CURLcode curlResult = curl_easy_perform(curl);
 
         if (curlResult == CURLE_OK) {
-            out->statusCodeNull = FB_FALSE;
-            if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->statusCode) != CURLE_OK) {
-                throwException(status, curlErrorBuffer);
+            // libcurl writes a long here: it must not go directly into the SMALLINT field
+            long statusCode = 0;
+            const CURLcode codeResult = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &statusCode);
+            if (codeResult != CURLE_OK) {
+                throwError(status, curl_easy_strerror(codeResult));
             }
+            if (statusCode < 0 || statusCode > 32767) {
+                throwException(status, "Unexpected response status code %ld.", statusCode);
+            }
+            out->statusCode = static_cast<ISC_SHORT>(statusCode);
+            out->statusCodeNull = FB_FALSE;
 
             char* contentType = nullptr;
             if (curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &contentType) == CURLE_OK) {
@@ -752,7 +856,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                 }
             }
             else {
-                throwException(status, curlErrorBuffer);
+                throwError(status, "Can't get the content type of the response.");
             }
 
 #if CURL_AT_LEAST_VERSION(7,50,0)
@@ -767,7 +871,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
             if (curlErrorMessage.empty())
                 curlErrorMessage.assign(curl_easy_strerror(curlResult));
 
-            throwException(status, curlErrorMessage.c_str());
+            throwError(status, curlErrorMessage);
         }
 
 
@@ -789,6 +893,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
         }
         m_needFetch = !m_needFetch;
         // response headers
+        out->statusTextNull = FB_TRUE;
         const std::string headers = m_responseHeaders.str();
         out->headersNull = headers.empty() ? FB_TRUE : FB_FALSE;
         if (!out->headersNull) {
@@ -798,7 +903,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                 if (statusText.size() > 1024) {
                     throwException(status, "The STATUS_TEXT value is too long.");
                 }
-                out->statusText.length = static_cast<USHORT>(std::min<size_t>(statusText.size(), 1024));
+                out->statusText.length = static_cast<ISC_USHORT>(std::min<size_t>(statusText.size(), 1024));
                 statusText.copy(out->statusText.str, out->statusText.length);
             }
 
@@ -825,8 +930,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                     str_len -= len;
                 }
             }
-            headersBlob->close(status);
-            headersBlob.release();
+            closeBlob(status, headersBlob);
         }
 
         // response body
@@ -855,8 +959,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                     str_len -= len;
                 }
             }
-            responseBodyBlob->close(status);
-            responseBodyBlob.release();
+            closeBlob(status, responseBodyBlob);
         }
         // contentType
         if (!out->contentTypeNull) {
@@ -864,7 +967,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                 throwException(status, "The CONTENT_TYPE value is too long.");
             }
 
-            out->contentType.length = static_cast<USHORT>(std::min<size_t>(m_resonseContentType.size(), 1024));
+            out->contentType.length = static_cast<ISC_USHORT>(std::min<size_t>(m_resonseContentType.size(), 1024));
             m_resonseContentType.copy(out->contentType.str, out->contentType.length);
         }
 
@@ -900,8 +1003,13 @@ FB_UDR_BEGIN_FUNCTION(urlEncode)
             return;
         }
         out->strNull = FB_FALSE;
-        
+        out->str.length = 0;
+        if (in->str.length == 0) {
+            // libcurl takes the length 0 as "call strlen()", but the value has no terminating zero
+            return;
+        }
 
+        initCurl(status);
         AutoCurlCleanup<CURL> curl(curl_easy_init());
 
         if (!curl) {
@@ -914,7 +1022,7 @@ FB_UDR_BEGIN_FUNCTION(urlEncode)
             if (str.size() > 32765) {
                 throwException(status, "The URL encode value is too long.");
             }
-            out->str.length = static_cast<USHORT>(std::min<size_t>(str.size(), 32765));
+            out->str.length = static_cast<ISC_USHORT>(std::min<size_t>(str.size(), 32765));
             str.copy(out->str.str, out->str.length);
         }
 
@@ -948,8 +1056,13 @@ FB_UDR_BEGIN_FUNCTION(urlDecode)
             return;
         }
         out->strNull = FB_FALSE;
+        out->str.length = 0;
+        if (in->str.length == 0) {
+            // libcurl takes the length 0 as "call strlen()", but the value has no terminating zero
+            return;
+        }
 
-
+        initCurl(status);
         AutoCurlCleanup<CURL> curl(curl_easy_init());
 
         if (!curl) {
@@ -963,7 +1076,7 @@ FB_UDR_BEGIN_FUNCTION(urlDecode)
             if (str.size() > 32765) {
                 throwException(status, "The URL decode value is too long.");
             }
-            out->str.length = static_cast<USHORT>(std::min<size_t>(str.size(), 32765));
+            out->str.length = static_cast<ISC_USHORT>(std::min<size_t>(str.size(), 32765));
             str.copy(out->str.str, out->str.length);
         }
 
@@ -1013,11 +1126,14 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
         if (!in->urlNull) {
             const std::string sUrl(in->url.str, in->url.length);
 
+            initCurl(status);
             AutoCurlUrlCleanup<CURLU> hUrl(curl_url());
+            if (!hUrl) {
+                throwError(status, "Can't initialize CURL.");
+            }
             auto rc = curl_url_set(hUrl, CURLUPART_URL, sUrl.c_str(), 0);
             if (rc != CURLUE_OK) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
             // scheme
             char* scheme = nullptr;
@@ -1031,7 +1147,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sScheme.size() > 256) {
                         throwException(status, "The SCHEME part of the URL is too long.");
                     }
-                    out->scheme.length = static_cast<USHORT>(std::min<size_t>(sScheme.size(), 256));
+                    out->scheme.length = static_cast<ISC_USHORT>(std::min<size_t>(sScheme.size(), 256));
                     sScheme.copy(out->scheme.str, out->scheme.length);
                 }
                 else {
@@ -1042,8 +1158,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                 out->schemeNull = FB_TRUE;
             }
             else {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
             // user
             char* user = nullptr;
@@ -1057,7 +1172,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sUser.size() > 256) {
                         throwException(status, "The USER part of the URL is too long.");
                     }
-                    out->user.length = static_cast<USHORT>(std::min<size_t>(sUser.size(), 256));
+                    out->user.length = static_cast<ISC_USHORT>(std::min<size_t>(sUser.size(), 256));
                     sUser.copy(out->user.str, out->user.length);
                 }
                 else {
@@ -1068,8 +1183,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                 out->userNull = FB_TRUE;
             }
             else {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
             // password
             char* password = nullptr;
@@ -1083,7 +1197,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sPassword.size() > 256) {
                         throwException(status, "The PASSWORD part of the URL is too long.");
                     }
-                    out->password.length = static_cast<USHORT>(std::min<size_t>(sPassword.size(), 256));
+                    out->password.length = static_cast<ISC_USHORT>(std::min<size_t>(sPassword.size(), 256));
                     sPassword.copy(out->password.str, out->password.length);
                 }
                 else {
@@ -1094,8 +1208,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                 out->passwordNull = FB_TRUE;
             }
             else {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
             // host
             char* host = nullptr;
@@ -1109,7 +1222,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sHost.size() > 1024) {
                         throwException(status, "The HOST part of the URL is too long.");
                     }
-                    out->host.length = static_cast<USHORT>(std::min<size_t>(sHost.size(), 1024));
+                    out->host.length = static_cast<ISC_USHORT>(std::min<size_t>(sHost.size(), 1024));
                     sHost.copy(out->host.str, out->host.length);
                 }
                 else {
@@ -1120,8 +1233,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                 out->hostNull = FB_TRUE;
             }
             else {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
             // port
             char* port = nullptr;
@@ -1138,11 +1250,8 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     try {
                         out->port = std::stol(sPort);
                     }
-                    catch (const std::invalid_argument& e) {
-                        throwException(status, e.what());
-                    }
-                    catch (const std::out_of_range& e) {
-                        throwException(status, e.what());
+                    catch (const std::exception& e) {
+                        throwError(status, e.what());
                     }
                 }
                 else {
@@ -1153,8 +1262,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                 out->portNull = FB_TRUE;
             }
             else {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
             // path
             char* path = nullptr;
@@ -1168,7 +1276,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sPath.size() > 32765) {
                         throwException(status, "The PATH part of the URL is too long.");
                     }
-                    out->path.length = static_cast<USHORT>(std::min<size_t>(sPath.size(), 32765));
+                    out->path.length = static_cast<ISC_USHORT>(std::min<size_t>(sPath.size(), 32765));
                     sPath.copy(out->path.str, out->path.length);
                 }
                 else {
@@ -1176,8 +1284,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                 }
             }
             else {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
             // query
             char* query = nullptr;
@@ -1191,7 +1298,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sQuery.size() > 32765) {
                         throwException(status, "The QUERY part of the URL is too long.");
                     }
-                    out->query.length = static_cast<USHORT>(std::min<size_t>(sQuery.size(), 32765));
+                    out->query.length = static_cast<ISC_USHORT>(std::min<size_t>(sQuery.size(), 32765));
                     sQuery.copy(out->query.str, out->query.length);
                 }
                 else {
@@ -1202,8 +1309,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                 out->queryNull = FB_TRUE;
             }
             else {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
             // fragment
             char* fragment = nullptr;
@@ -1217,7 +1323,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                     if (sFragment.size() > 32765) {
                         throwException(status, "The FRAGMENT part of the URL is too long.");
                     }
-                    out->fragment.length = static_cast<USHORT>(std::min<size_t>(sFragment.size(), 32765));
+                    out->fragment.length = static_cast<ISC_USHORT>(std::min<size_t>(sFragment.size(), 32765));
                     sFragment.copy(out->fragment.str, out->fragment.length);
                 }
                 else {
@@ -1228,8 +1334,7 @@ FB_UDR_BEGIN_PROCEDURE(parseUrl)
                 out->fragmentNull = FB_TRUE;
             }
             else {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
 #else
@@ -1284,15 +1389,18 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
     FB_UDR_EXECUTE_FUNCTION
     {
 #if CURL_AT_LEAST_VERSION(7,62,0)
+        initCurl(status);
         AutoCurlUrlCleanup<CURLU> hUrl(curl_url());
+        if (!hUrl) {
+            throwError(status, "Can't initialize CURL.");
+        }
         CURLUcode rc = CURLUE_OK;
         // scheme
         if (!in->schemeNull) {
             std::string scheme(in->scheme.str, in->scheme.length);
             rc = curl_url_set(hUrl, CURLUPART_SCHEME, scheme.c_str(), 0);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
         // user
@@ -1300,8 +1408,7 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
             std::string user(in->user.str, in->user.length);
             rc = curl_url_set(hUrl, CURLUPART_USER, user.c_str(), 0);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
         // password
@@ -1309,8 +1416,7 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
             std::string password(in->password.str, in->password.length);
             rc = curl_url_set(hUrl, CURLUPART_PASSWORD, password.c_str(), 0);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
         // host
@@ -1318,8 +1424,7 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
             std::string host(in->host.str, in->host.length);
             rc = curl_url_set(hUrl, CURLUPART_HOST, host.c_str(), 0);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
         // port
@@ -1327,8 +1432,7 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
             std::string port = std::to_string(in->port);
             rc = curl_url_set(hUrl, CURLUPART_PORT, port.c_str(), 0);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
         // path
@@ -1336,8 +1440,7 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
             std::string path(in->path.str, in->path.length);
             rc = curl_url_set(hUrl, CURLUPART_PATH, path.c_str(), 0);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
         // query
@@ -1345,8 +1448,7 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
             std::string query(in->query.str, in->query.length);
             rc = curl_url_set(hUrl, CURLUPART_QUERY, query.c_str(), 0);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
         // fragment
@@ -1354,8 +1456,7 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
             std::string fragment(in->fragment.str, in->fragment.length);
             rc = curl_url_set(hUrl, CURLUPART_FRAGMENT, fragment.c_str(), 0);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
         // build URL
@@ -1371,12 +1472,11 @@ FB_UDR_BEGIN_FUNCTION(buildUrl)
             if (sUrl.size() > 32765) {
                 throwException(status, "The URL is too long.");
             }
-            out->url.length = static_cast<USHORT>(std::min<size_t>(sUrl.size(), 32765));
+            out->url.length = static_cast<ISC_USHORT>(std::min<size_t>(sUrl.size(), 32765));
             sUrl.copy(out->url.str, out->url.length);
         } 
         else {
-            std::string errorMessage(curl_url_strerror(rc));
-            throwException(status, errorMessage.c_str());
+            throwError(status, curl_url_strerror(rc));
         }
 #else
         throwException(status, "The function is not supported with the current version of libcurl (minimum version 7.62.0). Recompile the library with the updated version of libcurl.");
@@ -1411,22 +1511,24 @@ FB_UDR_BEGIN_FUNCTION(urlAppendQuery)
     FB_UDR_EXECUTE_FUNCTION
     {
 #if CURL_AT_LEAST_VERSION(7,62,0)
+        initCurl(status);
         AutoCurlUrlCleanup<CURLU> hUrl(curl_url());
+        if (!hUrl) {
+            throwError(status, "Can't initialize CURL.");
+        }
         CURLUcode rc = CURLUE_OK;
         // url
         std::string url(in->url.str, in->url.length);
         rc = curl_url_set(hUrl, CURLUPART_URL, url.c_str(), 0);
         if (rc) {
-            std::string errorMessage(curl_url_strerror(rc));
-            throwException(status, errorMessage.c_str());
+            throwError(status, curl_url_strerror(rc));
         }
         // query
         if (!in->queryNull) {
             std::string query(in->query.str, in->query.length);
             rc = curl_url_set(hUrl, CURLUPART_QUERY, query.c_str(), in->urlEncode ? CURLU_APPENDQUERY | CURLU_URLENCODE : CURLU_APPENDQUERY);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
 
@@ -1443,12 +1545,11 @@ FB_UDR_BEGIN_FUNCTION(urlAppendQuery)
             if (sUrl.size() > 32765) {
                 throwException(status, "The URL is too long.");
             }
-            out->url.length = static_cast<USHORT>(std::min<size_t>(sUrl.size(), 32765));
+            out->url.length = static_cast<ISC_USHORT>(std::min<size_t>(sUrl.size(), 32765));
             sUrl.copy(out->url.str, out->url.length);
         }
         else {
-            std::string errorMessage(curl_url_strerror(rc));
-            throwException(status, errorMessage.c_str());
+            throwError(status, curl_url_strerror(rc));
         }
 #else
         throwException(status, "The function is not supported with the current version of libcurl (minimum version 7.62.0). Recompile the library with the updated version of libcurl.");
@@ -1483,20 +1584,22 @@ FB_UDR_BEGIN_FUNCTION(appendQuery)
     FB_UDR_EXECUTE_FUNCTION
     {
 #if CURL_AT_LEAST_VERSION(7,62,0)
+        initCurl(status);
         AutoCurlUrlCleanup<CURLU> hUrl(curl_url());
+        if (!hUrl) {
+            throwError(status, "Can't initialize CURL.");
+        }
         CURLUcode rc = CURLUE_OK;
         rc = curl_url_set(hUrl, CURLUPART_URL, "http://localhost", 0);
         if (rc) {
-            std::string errorMessage(curl_url_strerror(rc));
-            throwException(status, errorMessage.c_str());
+            throwError(status, curl_url_strerror(rc));
         }
         // query
         if (!in->queryNull) {
             std::string query(in->query.str, in->query.length);
             rc = curl_url_set(hUrl, CURLUPART_QUERY, query.c_str(), 0);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
         // new query
@@ -1504,8 +1607,7 @@ FB_UDR_BEGIN_FUNCTION(appendQuery)
             std::string newQuery(in->newQuery.str, in->newQuery.length);
             rc = curl_url_set(hUrl, CURLUPART_QUERY, newQuery.c_str(), in->urlEncode ? CURLU_APPENDQUERY | CURLU_URLENCODE : CURLU_APPENDQUERY);
             if (rc) {
-                std::string errorMessage(curl_url_strerror(rc));
-                throwException(status, errorMessage.c_str());
+                throwError(status, curl_url_strerror(rc));
             }
         }
 
@@ -1522,7 +1624,7 @@ FB_UDR_BEGIN_FUNCTION(appendQuery)
                 if (sQuery.size() > 32765) {
                     throwException(status, "The QUERY part of the URL is too long.");
                 }
-                out->query.length = static_cast<USHORT>(std::min<size_t>(sQuery.size(), 32765));
+                out->query.length = static_cast<ISC_USHORT>(std::min<size_t>(sQuery.size(), 32765));
                 sQuery.copy(out->query.str, out->query.length);
             }
             else {
@@ -1533,8 +1635,7 @@ FB_UDR_BEGIN_FUNCTION(appendQuery)
             out->queryNull = FB_TRUE;
         }
         else {
-            std::string errorMessage(curl_url_strerror(rc));
-            throwException(status, errorMessage.c_str());
+            throwError(status, curl_url_strerror(rc));
         }
 #else
         throwException(status, "The function is not supported with the current version of libcurl (minimum version 7.62.0). Recompile the library with the updated version of libcurl.");
@@ -1589,8 +1690,7 @@ FB_UDR_BEGIN_PROCEDURE(parseHeaders)
                     headers.write(buffer, l);
                     break;
                 default:
-                    headersBlob->close(status);
-                    headersBlob.release();
+                    closeBlob(status, headersBlob);
                     eof = true;
                     break;
                 }
@@ -1620,7 +1720,7 @@ FB_UDR_BEGIN_PROCEDURE(parseHeaders)
             }
 
             out->headerLineNull = FB_FALSE;
-            out->headerLine.length = static_cast<USHORT>(std::min<size_t>(line.size(), 32765));
+            out->headerLine.length = static_cast<ISC_USHORT>(std::min<size_t>(line.size(), 32765));
             line.copy(out->headerLine.str, out->headerLine.length);
 
             auto colonPos = line.find(":");
@@ -1635,14 +1735,14 @@ FB_UDR_BEGIN_PROCEDURE(parseHeaders)
                 if (name.size() > 1024) {
                     throwException(status, "The Header name is too long.");
                 }
-                out->headerName.length = static_cast<USHORT>(std::min<size_t>(name.size(), 1024));
+                out->headerName.length = static_cast<ISC_USHORT>(std::min<size_t>(name.size(), 1024));
                 name.copy(out->headerName.str, out->headerName.length);
 
                 trim(value);
                 if (value.size() > 32765) {
                     throwException(status, "The Header value is too long.");
                 }
-                out->headerValue.length = static_cast<USHORT>(std::min<size_t>(value.size(), 32765));
+                out->headerValue.length = static_cast<ISC_USHORT>(std::min<size_t>(value.size(), 32765));
                 value.copy(out->headerValue.str, out->headerValue.length);
             } 
             else {
@@ -1687,7 +1787,7 @@ FB_UDR_BEGIN_FUNCTION(getHeaderValue)
         }
         
         std::string headerName(in->headerName.str, in->headerName.length);
-        std::transform(headerName.begin(), headerName.end(), headerName.begin(), ::toupper);
+        toUpperAscii(headerName);
 
         Firebird::AutoRelease<Firebird::IAttachment> att(context->getAttachment(status));
         Firebird::AutoRelease<Firebird::ITransaction> tra(context->getTransaction(status));
@@ -1706,8 +1806,7 @@ FB_UDR_BEGIN_FUNCTION(getHeaderValue)
                     headers.write(buffer, l);
                     break;
                 default:
-                    headersBlob->close(status);
-                    headersBlob.release();
+                    closeBlob(status, headersBlob);
                     eof = true;
                     break;
             }
@@ -1725,7 +1824,7 @@ FB_UDR_BEGIN_FUNCTION(getHeaderValue)
             if (colonPos != std::string::npos) {
                 std::string name = line.substr(0, colonPos);
                 trim(name);
-                std::transform(name.begin(), name.end(), name.begin(), ::toupper);
+                toUpperAscii(name);
 
                 if (name == headerName) {
                     std::string value = line.substr(colonPos + 1);
@@ -1734,7 +1833,7 @@ FB_UDR_BEGIN_FUNCTION(getHeaderValue)
                         throwException(status, "The Header value is too long.");
                     }
                     out->headerValueNull = FB_FALSE;
-                    out->headerValue.length = static_cast<USHORT>(std::min<size_t>(value.size(), 32765));
+                    out->headerValue.length = static_cast<ISC_USHORT>(std::min<size_t>(value.size(), 32765));
                     value.copy(out->headerValue.str, out->headerValue.length);
 
                     break;
