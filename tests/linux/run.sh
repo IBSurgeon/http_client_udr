@@ -63,8 +63,9 @@ echo "create or alter user SYSDBA password '$PW';" | $ISQL -user SYSDBA security
 if [ -n "${SANITIZE:-}" ]; then
     export ASAN_OPTIONS="detect_leaks=0:log_path=$ASAN_LOG:handle_segv=0:alloc_dealloc_mismatch=0"
     export UBSAN_OPTIONS="print_stacktrace=1:log_path=$ASAN_LOG"
-    PRELOAD=$(gcc -print-file-name=libasan.so)
-    PRELOAD=$(readlink -f "$PRELOAD")
+    # The official Firebird binaries have libstdc++ linked statically. ASan needs the shared
+    # one loaded at start, or its __cxa_throw interceptor finds no real function.
+    PRELOAD="$(readlink -f "$(gcc -print-file-name=libasan.so)") $(readlink -f "$(gcc -print-file-name=libstdc++.so.6)")"
     LD_PRELOAD=$PRELOAD nohup "$FB/bin/fbguard" -forever </dev/null >/tmp/http_udr_fbguard.log 2>&1 &
 else
     nohup "$FB/bin/fbguard" -forever </dev/null >/tmp/http_udr_fbguard.log 2>&1 &
