@@ -36,6 +36,7 @@ project(http_client_udr
 ############
 
 option(BUILD_SHARED_LIBS "Build shared library" ON)
+option(HTTP_UDR_SANITIZE "Build with AddressSanitizer and UBSan (for tests only)" OFF)
 
 set(CMAKE_BINARY_DIR ${CMAKE_SOURCE_DIR}/build)
 
@@ -91,7 +92,12 @@ endif()
 file(GLOB_RECURSE sources "src/*")
 add_library(http_client_udr SHARED ${sources}) 
 
-set(FIREBIRD_DIR /opt/firebird)
+if(HTTP_UDR_SANITIZE)
+    target_compile_options(http_client_udr PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    set_property(TARGET http_client_udr APPEND_STRING PROPERTY LINK_FLAGS " -fsanitize=address,undefined")
+endif()
+
+set(FIREBIRD_DIR /opt/firebird CACHE PATH "Firebird root directory (include/ and plugins/udr/)")
 set(FIREBIRD_INCLUDE_DIR ${FIREBIRD_DIR}/include)
 set(FIREBIRD_LIB_DIR ${FIREBIRD_DIR}/lib)
 set(FIREBIRD_UDR_DIR ${FIREBIRD_DIR}/plugins/udr)
