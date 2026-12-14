@@ -30,12 +30,15 @@
 #include <memory>
 #include <vector>
 #include <unordered_map>
+#include <utility>
 #include <algorithm>
 #include <sstream>
 #include <cstdarg>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <curl/curl.h>
@@ -305,6 +308,21 @@ namespace {
 
     using CURLoptionValues = std::unordered_map<CURLoption, std::string>;
 
+    // The SQL option names CURLOPT_PROTOCOLS_STR and CURLOPT_REDIR_PROTOCOLS_STR work with every
+    // libcurl version. Before libcurl 7.85.0 they are converted to the bit mask options.
+#if CURL_AT_LEAST_VERSION(7,85,0)
+    constexpr CURLoption OPT_PROTOCOLS = CURLOPT_PROTOCOLS_STR;
+    constexpr CURLoption OPT_REDIR_PROTOCOLS = CURLOPT_REDIR_PROTOCOLS_STR;
+#else
+    constexpr CURLoption OPT_PROTOCOLS = CURLOPT_PROTOCOLS;
+    constexpr CURLoption OPT_REDIR_PROTOCOLS = CURLOPT_REDIR_PROTOCOLS;
+#endif
+
+    // Protocols that are permitted when the options do not give a list.
+    constexpr char DEFAULT_PROTOCOLS[] = "http,https";
+    // Default time limit for the connection phase, in seconds (the default of libcurl is 300).
+    constexpr long DEFAULT_CONNECT_TIMEOUT = 30;
+
     CURLoption getCURLOptionFromString(std::string_view option)
     {
         if (option == "CURLOPT_DNS_SERVERS") {
@@ -402,6 +420,15 @@ namespace {
         else if (option == "CURLOPT_MAXREDIRS") {
             return CURLOPT_MAXREDIRS;
         }
+        else if (option == "CURLOPT_PROTOCOLS_STR") {
+            return OPT_PROTOCOLS;
+        }
+        else if (option == "CURLOPT_REDIR_PROTOCOLS_STR") {
+            return OPT_REDIR_PROTOCOLS;
+        }
+        else if (option == "CURLOPT_MAXFILESIZE_LARGE") {
+            return CURLOPT_MAXFILESIZE_LARGE;
+        }
         else {
             std::string sOption(option);
             throw std::runtime_error(std::string("Unsupported CURL option ") + sOption);
@@ -413,7 +440,15 @@ namespace {
         // parse status text from header
         std::string preStatusText = httpVersionToString(http_version) + " " + std::to_string(statusCode) + " ";
 
-        auto start = headers.find(preStatusText);
+        // With redirects the text has the headers of every response. The last status line is used.
+        auto start = std::string::npos;
+        for (auto pos = headers.find(preStatusText); pos != std::string::npos;
+            pos = headers.find(preStatusText, pos + 1))
+        {
+            if (pos == 0 || headers[pos - 1] == '\n') {
+                start = pos;
+            }
+        }
         if (start == std::string::npos) return "";
         auto offset = start + preStatusText.size();
 
@@ -428,25 +463,12 @@ namespace {
 
 
     // The callbacks are called from C code of libcurl: no exception may leave them.
-    size_t read_callback(char* ptr, size_t size, size_t nmemb, void* userdata) noexcept
+
+    // The request body is given to libcurl as a memory block, so libcurl does not read data.
+    // This callback only replaces the default one, which reads stdin of the server process.
+    size_t read_nothing(char*, size_t, size_t, void*) noexcept
     {
-        try {
-            std::istream* from = static_cast<std::istream*>(userdata);
-            if (!from)
-                return CURL_READFUNC_ABORT;
-
-            if (from->eof()) return 0;
-
-            const size_t capacity = size * nmemb;
-            from->read(ptr, static_cast<std::streamsize>(capacity));
-            if (from->bad())
-                return CURL_READFUNC_ABORT;
-
-            return static_cast<size_t>(from->gcount());
-        }
-        catch (...) {
-            return CURL_READFUNC_ABORT;
-        }
+        return 0;
     }
 
     size_t write_data(void* ptr, size_t size, size_t nmemb, void* stream) noexcept
@@ -467,15 +489,114 @@ namespace {
         }
     }
 
+    // State of one transfer. The callbacks of libcurl use it.
+    struct TransferContext
+    {
+        Firebird::ThrowStatusWrapper* status = nullptr;
+        Firebird::IAttachment* att = nullptr;
+        Firebird::ITransaction* tra = nullptr;
+        // The BLOB for the response body. It is created when the first data comes.
+        ISC_QUAD* blobId = nullptr;
+        Firebird::AutoRelease<Firebird::IBlob> blob{ nullptr };
+        curl_off_t written = 0;
+        curl_off_t limit = 0; // 0: no limit
+        bool tooLarge = false;
+        // An error of Firebird that was raised in a callback
+        Firebird::AutoDispose<Firebird::IStatus> error{ nullptr };
+        std::chrono::steady_clock::time_point lastCheck = std::chrono::steady_clock::now();
+
+        void keepError(const Firebird::FbException& e) noexcept
+        {
+            try {
+                if (!error.hasData()) {
+                    error.reset(e.getStatus()->clone());
+                }
+            }
+            catch (...) {
+            }
+        }
+    };
+
+    // Writes the response body directly into the BLOB. The memory use does not depend on the body size.
+    size_t write_body(char* ptr, size_t size, size_t nmemb, void* userdata) noexcept
+    {
+        const size_t total = size * nmemb;
+        const size_t failure = (total == 0) ? 1 : 0;
+        TransferContext* const ctx = static_cast<TransferContext*>(userdata);
+        if (!ctx)
+            return failure;
+        if (total == 0)
+            return 0;
+
+        try {
+            if (ctx->limit > 0 && ctx->written + static_cast<curl_off_t>(total) > ctx->limit) {
+                ctx->tooLarge = true;
+                return failure;
+            }
+
+            if (!ctx->blob.hasData()) {
+                const unsigned char bpb[] = {
+                    isc_bpb_version1,
+                    isc_bpb_type, 1, isc_bpb_type_stream,
+                    isc_bpb_storage, 1, isc_bpb_storage_temp
+                };
+                ctx->blob.reset(ctx->att->createBlob(ctx->status, ctx->tra, ctx->blobId, sizeof(bpb), bpb));
+            }
+
+            size_t offset = 0;
+            while (offset < total) {
+                const size_t len = std::min<size_t>(total - offset, MAX_SEGMENT_SIZE);
+                ctx->blob->putSegment(ctx->status, static_cast<unsigned int>(len), ptr + offset);
+                offset += len;
+            }
+            ctx->written += static_cast<curl_off_t>(total);
+            return total;
+        }
+        catch (const Firebird::FbException& e) {
+            ctx->keepError(e);
+            return failure;
+        }
+        catch (...) {
+            return failure;
+        }
+    }
+
+    // libcurl calls it often during a transfer. Two times in a second it makes a short call
+    // to the engine. This call fails when the request is cancelled or the attachment is shut down.
+    // Then the transfer stops.
+    int progress_callback(void* userdata, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept
+    {
+        TransferContext* const ctx = static_cast<TransferContext*>(userdata);
+        if (!ctx)
+            return 0;
+
+        try {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - ctx->lastCheck < std::chrono::milliseconds(500))
+                return 0;
+            ctx->lastCheck = now;
+
+            const unsigned char items[] = { isc_info_tra_id };
+            unsigned char buffer[32];
+            ctx->tra->getInfo(ctx->status, sizeof(items), items, sizeof(buffer), buffer);
+            return 0;
+        }
+        catch (const Firebird::FbException& e) {
+            ctx->keepError(e);
+            return 1;
+        }
+        catch (...) {
+            return 1;
+        }
+    }
+
     CURLoptionValues parseCurlOptions(const std::string& options)
     {
         CURLoptionValues optionValues;
         size_t offset = 0;
         while (offset < options.size()) {
-            size_t lPos = options.find("\r\n", offset);
-            if (lPos == std::string::npos) {
-                lPos = options.find("\n", offset);
-            }
+            // a line ends with LF; trim() removes CR
+            const size_t lPos = options.find('\n', offset);
             std::string line = options.substr(offset, lPos - offset);
             trim(line);
             if (!line.empty()) {
@@ -499,146 +620,189 @@ namespace {
         return optionValues;
     }
 
+    std::string optionName(CURLoption option)
+    {
+#if CURL_AT_LEAST_VERSION(7,73,0)
+        const curl_easyoption* const info = curl_easy_option_by_id(option);
+        if (info && info->name) {
+            return std::string("CURLOPT_") + info->name;
+        }
+#endif
+        return std::string("number ") + std::to_string(static_cast<long>(option));
+    }
+
+    // Strict conversion of an option value: the complete text must be a number.
+    long long toNumber(CURLoption option, const std::string& value)
+    {
+        size_t used = 0;
+        long long result = 0;
+        try {
+            result = std::stoll(value, &used, 10);
+        }
+        catch (const std::exception&) {
+            used = 0;
+        }
+        if (value.empty() || used != value.size()) {
+            throw std::runtime_error("Invalid numeric value for CURL option " + optionName(option));
+        }
+        return result;
+    }
+
+    long toLong(CURLoption option, const std::string& value)
+    {
+        const long long result = toNumber(option, value);
+        // the parentheses stop the min and max macros of the Windows headers
+        if (result < (std::numeric_limits<long>::min)() || result > (std::numeric_limits<long>::max)()) {
+            throw std::runtime_error("Invalid numeric value for CURL option " + optionName(option));
+        }
+        return static_cast<long>(result);
+    }
+
+    // Sets one option. An option that libcurl does not accept gives an error, it is not ignored.
+    template <typename T>
+    void setOption(CURL* curl, CURLoption option, T value)
+    {
+        const CURLcode result = curl_easy_setopt(curl, option, value);
+        if (result != CURLE_OK) {
+            throw std::runtime_error("Can't set CURL option " + optionName(option) + ": " +
+                curl_easy_strerror(result));
+        }
+    }
+
+    // Sets the list of permitted protocols, for example "http,https".
+    void setProtocols(CURL* curl, CURLoption option, const std::string& list)
+    {
+        if (list.empty()) {
+            throw std::runtime_error("The list of protocols is empty for CURL option " + optionName(option));
+        }
+#if CURL_AT_LEAST_VERSION(7,85,0)
+        setOption(curl, option, list.c_str());
+#else
+        static const std::pair<const char*, long> known[] = {
+            {"dict", CURLPROTO_DICT}, {"file", CURLPROTO_FILE}, {"ftp", CURLPROTO_FTP},
+            {"ftps", CURLPROTO_FTPS}, {"gopher", CURLPROTO_GOPHER}, {"http", CURLPROTO_HTTP},
+            {"https", CURLPROTO_HTTPS}, {"imap", CURLPROTO_IMAP}, {"imaps", CURLPROTO_IMAPS},
+            {"ldap", CURLPROTO_LDAP}, {"ldaps", CURLPROTO_LDAPS}, {"pop3", CURLPROTO_POP3},
+            {"pop3s", CURLPROTO_POP3S}, {"rtsp", CURLPROTO_RTSP}, {"scp", CURLPROTO_SCP},
+            {"sftp", CURLPROTO_SFTP}, {"smb", CURLPROTO_SMB}, {"smbs", CURLPROTO_SMBS},
+            {"smtp", CURLPROTO_SMTP}, {"smtps", CURLPROTO_SMTPS}, {"telnet", CURLPROTO_TELNET},
+            {"tftp", CURLPROTO_TFTP}, {"all", CURLPROTO_ALL}
+        };
+
+        long mask = 0;
+        size_t offset = 0;
+        while (offset <= list.size()) {
+            size_t end = list.find(',', offset);
+            if (end == std::string::npos) {
+                end = list.size();
+            }
+            std::string name = list.substr(offset, end - offset);
+            trim(name);
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+                });
+            if (!name.empty()) {
+                bool found = false;
+                for (const auto& [knownName, bit] : known) {
+                    if (name == knownName) {
+                        mask |= bit;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    throw std::runtime_error("Unknown protocol " + name);
+                }
+            }
+            offset = end + 1;
+        }
+        if (mask == 0) {
+            throw std::runtime_error("The list of protocols is empty for CURL option " + optionName(option));
+        }
+        setOption(curl, option, mask);
+#endif
+    }
+
     void setCurlOptions(CURL* curl, const CURLoptionValues& options)
     {
         for (const auto& [option, value] : options) {
             switch (option) {
-            case CURLOPT_PORT:
-                curl_easy_setopt(curl, CURLOPT_PORT, std::stol(value));
-                break;
-
+            // options with a text value
             case CURLOPT_DNS_SERVERS:
-                curl_easy_setopt(curl, CURLOPT_DNS_SERVERS, value.c_str());
-                break;
-
             case CURLOPT_PROXY:
-                curl_easy_setopt(curl, CURLOPT_PROXY, value.c_str());
-                break;
-
 #if CURL_AT_LEAST_VERSION(7,52,0)
             case CURLOPT_PRE_PROXY:
-                curl_easy_setopt(curl, CURLOPT_PRE_PROXY, value.c_str());
-                break;
-#endif
-
-            case CURLOPT_PROXYPORT:
-                curl_easy_setopt(curl, CURLOPT_PROXYPORT, std::stol(value));
-                break;
-
-            case CURLOPT_PROXYUSERPWD:
-                curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, value.c_str());
-                break;
-
-            case CURLOPT_PROXYUSERNAME:
-                curl_easy_setopt(curl, CURLOPT_PROXYUSERNAME, value.c_str());
-                break;
-
-            case CURLOPT_PROXYPASSWORD:
-                curl_easy_setopt(curl, CURLOPT_PROXYPASSWORD, value.c_str());
-                break;
-
-#if CURL_AT_LEAST_VERSION(7,52,0)
             case CURLOPT_PROXY_TLSAUTH_USERNAME:
-                curl_easy_setopt(curl, CURLOPT_PROXY_TLSAUTH_USERNAME, value.c_str());
-                break;
-
             case CURLOPT_PROXY_TLSAUTH_PASSWORD:
-                curl_easy_setopt(curl, CURLOPT_PROXY_TLSAUTH_PASSWORD, value.c_str());
-                break;
-
             case CURLOPT_PROXY_TLSAUTH_TYPE:
-                curl_easy_setopt(curl, CURLOPT_PROXY_TLSAUTH_TYPE, value.c_str());
-                break;
 #endif
-
+            case CURLOPT_PROXYUSERPWD:
+            case CURLOPT_PROXYUSERNAME:
+            case CURLOPT_PROXYPASSWORD:
 #if CURL_AT_LEAST_VERSION(7,21,4)
             case CURLOPT_TLSAUTH_USERNAME:
-                curl_easy_setopt(curl, CURLOPT_TLSAUTH_USERNAME, value.c_str());
-                break;
-
             case CURLOPT_TLSAUTH_PASSWORD:
-                curl_easy_setopt(curl, CURLOPT_TLSAUTH_PASSWORD, value.c_str());
-                break;
-
             case CURLOPT_TLSAUTH_TYPE:
-                curl_easy_setopt(curl, CURLOPT_TLSAUTH_TYPE, value.c_str());
-                break;
 #endif
-
-            case CURLOPT_SSL_VERIFYHOST:
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, std::stol(value));
-                break;
-
-            case CURLOPT_SSL_VERIFYPEER:
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, std::stol(value));
-                break;
-
             case CURLOPT_SSLCERT:
-                curl_easy_setopt(curl, CURLOPT_SSLCERT, value.c_str());
-                break;
-
             case CURLOPT_SSLKEY:
-                curl_easy_setopt(curl, CURLOPT_SSLKEY, value.c_str());
-                break;
-
             case CURLOPT_SSLCERTTYPE:
-                curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE, value.c_str());
-                break;
-
             case CURLOPT_CAINFO:
-                curl_easy_setopt(curl, CURLOPT_CAINFO, value.c_str());
+            case CURLOPT_USERAGENT:
+                setOption(curl, option, value.c_str());
                 break;
 
+            // options with a numeric value
+            case CURLOPT_PORT:
+            case CURLOPT_PROXYPORT:
+            case CURLOPT_SSL_VERIFYHOST:
+            case CURLOPT_SSL_VERIFYPEER:
             case CURLOPT_TIMEOUT:
-                curl_easy_setopt(curl, CURLOPT_TIMEOUT, std::stol(value));
-                break;
-
             case CURLOPT_TIMEOUT_MS:
-                curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, std::stol(value));
-                break;
-
             case CURLOPT_TCP_KEEPALIVE:
-                curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, std::stol(value));
-                break;
-
             case CURLOPT_TCP_KEEPIDLE:
-                curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, std::stol(value));
-                break;
-
 #if CURL_AT_LEAST_VERSION(7,25,0)
             case CURLOPT_TCP_KEEPINTVL:
-                curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, std::stol(value));
-                break;
 #endif
-
             case CURLOPT_CONNECTTIMEOUT:
-                curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, std::stol(value));
-                break;
-
-            case CURLOPT_USERAGENT:
-                curl_easy_setopt(curl, CURLOPT_USERAGENT, value.c_str());
-                break;
-
             case CURLOPT_FOLLOWLOCATION:
-                curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, std::stol(value));
+            case CURLOPT_MAXREDIRS:
+                setOption(curl, option, toLong(option, value));
                 break;
 
-            case CURLOPT_MAXREDIRS:
-                curl_easy_setopt(curl, CURLOPT_MAXREDIRS, std::stol(value));
+            case CURLOPT_MAXFILESIZE_LARGE:
+                setOption(curl, option, static_cast<curl_off_t>(toNumber(option, value)));
+                break;
+
+            case OPT_PROTOCOLS:
+            case OPT_REDIR_PROTOCOLS:
+                setProtocols(curl, option, value);
                 break;
 
             default:
                 // parseCurlOptions() accepts only the options listed above
-                break;
+                throw std::runtime_error("Unsupported CURL option " + optionName(option));
             }
         }
+
         // Some default values differ from those accepted in libCurl.
         if (options.find(CURLOPT_FOLLOWLOCATION) == options.cend()) {
             // go to the "Location:" specified in the HTTP header
-            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+            setOption(curl, CURLOPT_FOLLOWLOCATION, 1L);
         }
         if (options.find(CURLOPT_MAXREDIRS) == options.cend()) {
-            curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 50L);
+            setOption(curl, CURLOPT_MAXREDIRS, 50L);
+        }
+        if (options.find(CURLOPT_CONNECTTIMEOUT) == options.cend()) {
+            setOption(curl, CURLOPT_CONNECTTIMEOUT, DEFAULT_CONNECT_TIMEOUT);
+        }
+        // Only HTTP and HTTPS by default: other protocols of libcurl (file, ftp, scp, ...)
+        // give access to files and services of the database server.
+        if (options.find(OPT_PROTOCOLS) == options.cend()) {
+            setProtocols(curl, OPT_PROTOCOLS, DEFAULT_PROTOCOLS);
+        }
+        if (options.find(OPT_REDIR_PROTOCOLS) == options.cend()) {
+            setProtocols(curl, OPT_REDIR_PROTOCOLS, DEFAULT_PROTOCOLS);
         }
     }
 }
@@ -756,15 +920,30 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
         }
         }
         
-        if (!in->optionsNull) {
-            std::string curlOptions(in->options.str, in->options.length);
-            try {
-                setCurlOptions(curl, parseCurlOptions(curlOptions));
+        // The options are applied always: without the OPTIONS parameter the defaults are set.
+        curl_off_t maxFileSize = 0;
+        try {
+            CURLoptionValues curlOptions;
+            if (!in->optionsNull) {
+                curlOptions = parseCurlOptions(std::string(in->options.str, in->options.length));
             }
-            catch (const std::exception& e) {
-                throwError(status, e.what());
+            setCurlOptions(curl, curlOptions);
+
+            const auto limit = curlOptions.find(CURLOPT_MAXFILESIZE_LARGE);
+            if (limit != curlOptions.cend()) {
+                maxFileSize = static_cast<curl_off_t>(toNumber(CURLOPT_MAXFILESIZE_LARGE, limit->second));
             }
         }
+        catch (const std::exception& e) {
+            throwError(status, e.what());
+        }
+
+        // These methods send the request body when it is not NULL. POST always has a body.
+        const bool bodyMethod =
+            httpMethod == HttpMethod::Post || httpMethod == HttpMethod::Put ||
+            httpMethod == HttpMethod::Patch || httpMethod == HttpMethod::Delete ||
+            httpMethod == HttpMethod::Options;
+        const bool sendBody = bodyMethod && (!in->bodyNull || httpMethod == HttpMethod::Post);
 
         // collecting headers
         AutoCurlHeadersFree<curl_slist> headers;
@@ -785,14 +964,27 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                 }
                 prev = pos + 1;
             }
+            // the last line can be without a line end
+            if (prev < sHeaders.size()) {
+                appendHeader(status, headers, sHeaders.substr(prev));
+            }
+        }
+        // libcurl adds "Content-Type: application/x-www-form-urlencoded" to a request with a body.
+        // POST keeps this default. For the other methods there is no default type:
+        // a header without a value removes it. A Content-Type from HEADERS is still sent.
+        if (sendBody && httpMethod != HttpMethod::Post && in->contentTypeNull) {
+            appendHeader(status, headers, "Content-Type:");
         }
         // set headers
         if (headers.hasData()) {
             curl_easy_setopt(curl, CURLOPT_HTTPHEADER, static_cast<curl_slist*>(headers));
         }
 
-        std::stringstream requestBody{};
-        if (!in->bodyNull) {
+        // The request body is in memory. libcurl gets its address and its size. Then the request
+        // has a Content-Length header, and libcurl can send the body again after a redirect
+        // or an authentication request.
+        std::string requestBody;
+        if (!in->bodyNull && sendBody) {
             Firebird::AutoRelease<Firebird::IBlob> bodyBlob(m_att->openBlob(status, m_tra, &in->body, 0, nullptr));
             bool eof = false;
             std::vector<char> vBuffer(MAX_SEGMENT_SIZE);
@@ -803,7 +995,7 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                 {
                 case Firebird::IStatus::RESULT_OK:
                 case Firebird::IStatus::RESULT_SEGMENT:
-                    requestBody.write(buffer, l);
+                    requestBody.append(buffer, l);
                     break;
                 default:
                     closeBlob(status, bodyBlob);
@@ -811,26 +1003,45 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
                     break;
                 }
             }
-            // set beginning of stream
-            requestBody.seekg(0, std::ios::beg);
         }
-        // The read callback is always ours: the default one reads stdin of the server process.
-        curl_easy_setopt(curl, CURLOPT_READDATA, static_cast<std::istream*>(&requestBody));
-        curl_easy_setopt(curl, CURLOPT_READFUNCTION, read_callback);
-        if (in->bodyNull && httpMethod == HttpMethod::Post) {
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0L);
+        if (sendBody) {
+            // CURLOPT_CUSTOMREQUEST (set above) keeps the method name PUT, PATCH, DELETE or OPTIONS.
+            // libcurl does not copy the data: requestBody lives until the end of the transfer.
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, requestBody.data());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(requestBody.size()));
         }
+        // The default read callback reads stdin of the server process.
+        curl_easy_setopt(curl, CURLOPT_READFUNCTION, read_nothing);
 
         // function called by cURL to record received headers 
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &m_responseHeaders);
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, write_data);
         // function called by cURL to record the received data 
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &m_response);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_data);
+        TransferContext transfer;
+        transfer.status = status;
+        transfer.att = m_att;
+        transfer.tra = m_tra;
+        transfer.blobId = &out->body;
+        transfer.limit = maxFileSize;
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &transfer);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_body);
+        // the progress callback stops the transfer when the request is cancelled
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress_callback);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 
 
         // execute a request
         CURLcode curlResult = curl_easy_perform(curl);
+
+        if (transfer.error.hasData()) {
+            // An error of Firebird in a callback, for example the request was cancelled.
+            // If the BLOB is open, the destructor of `transfer` releases it without close.
+            throw Firebird::FbException(status, transfer.error->getErrors());
+        }
+        if (transfer.tooLarge) {
+            throwError(status, "The response body is larger than the value of CURLOPT_MAXFILESIZE_LARGE.");
+        }
 
         if (curlResult == CURLE_OK) {
             // libcurl writes a long here: it must not go directly into the SMALLINT field
@@ -864,6 +1075,12 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
 #else
             m_http_version = CURL_HTTP_VERSION_1_1;
 #endif
+            // an empty response body gives NULL
+            if (transfer.blob.hasData()) {
+                closeBlob(status, transfer.blob);
+                out->bodyNull = FB_FALSE;
+            }
+
             m_needFetch = true;
         }
         else {
@@ -881,7 +1098,6 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
     Firebird::AutoRelease<Firebird::ITransaction> m_tra{ nullptr };
 
     bool m_needFetch = false;
-    std::ostringstream m_response{};
     std::ostringstream m_responseHeaders{};
     std::string m_resonseContentType{ "" };
     long m_http_version = 0;
@@ -933,34 +1149,8 @@ FB_UDR_BEGIN_PROCEDURE(sendHttpRequest)
             closeBlob(status, headersBlob);
         }
 
-        // response body
-        const std::string response = m_response.str();
-        out->bodyNull = response.empty() ? FB_TRUE : FB_FALSE;
-        if (!out->bodyNull) {
-            const unsigned char bpb[] = {
-                isc_bpb_version1,
-                isc_bpb_type, 1, isc_bpb_type_stream,
-                isc_bpb_storage, 1, isc_bpb_storage_temp
-            };
+        // the response body is already in the BLOB: write_body() wrote it during the transfer
 
-            Firebird::AutoRelease<Firebird::IBlob> responseBodyBlob =
-                m_att->createBlob(status, m_tra, &out->body, sizeof(bpb), bpb);
-
-            size_t str_len = response.length();
-            size_t offset = 0;
-            std::vector<char> vBuffer(MAX_SEGMENT_SIZE);
-            {
-                char* buffer = vBuffer.data();
-                while (str_len > 0) {
-                    const auto len = std::min<size_t>(str_len, MAX_SEGMENT_SIZE);
-                    memcpy(buffer, response.data() + offset, len);
-                    responseBodyBlob->putSegment(status, static_cast<unsigned int>(len), buffer);
-                    offset += len;
-                    str_len -= len;
-                }
-            }
-            closeBlob(status, responseBodyBlob);
-        }
         // contentType
         if (!out->contentTypeNull) {
             if (m_resonseContentType.size() > 1024) {
@@ -1715,7 +1905,7 @@ FB_UDR_BEGIN_PROCEDURE(parseHeaders)
                 trim(line);
             }
 
-            if (line.size() > 1024) {
+            if (line.size() > 32765) {
                 throwException(status, "The Header line is too long.");
             }
 
