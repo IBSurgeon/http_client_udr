@@ -207,8 +207,20 @@ CURLOPT_USERAGENT=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 * [CURLOPT_USERAGENT](https://curl.haxx.se/libcurl/c/CURLOPT_USERAGENT.html)
 * [CURLOPT_FOLLOWLOCATION](https://curl.haxx.se/libcurl/c/CURLOPT_FOLLOWLOCATION.html) (default value 1)
 * [CURLOPT_MAXREDIRS](https://curl.haxx.se/libcurl/c/CURLOPT_MAXREDIRS.html) (default value 50)
+* [CURLOPT_PROTOCOLS_STR](https://curl.haxx.se/libcurl/c/CURLOPT_PROTOCOLS_STR.html) (default value `http,https`)
+* [CURLOPT_REDIR_PROTOCOLS_STR](https://curl.haxx.se/libcurl/c/CURLOPT_REDIR_PROTOCOLS_STR.html) (default value `http,https`)
+* [CURLOPT_MAXFILESIZE_LARGE](https://curl.haxx.se/libcurl/c/CURLOPT_MAXFILESIZE_LARGE.html) (no limit by default)
 
 The list of supported options depends on which version of `libcurl` the library was built against.
+
+#### Default values and limits
+
+* Only the `http` and `https` protocols are permitted by default. Other protocols of `libcurl` (`file`, `ftp`, `scp` and others) give access to files and services of the database server. To permit them, set `CURLOPT_PROTOCOLS_STR`, for example `CURLOPT_PROTOCOLS_STR=http,https,ftp`. Redirects have a separate list: `CURLOPT_REDIR_PROTOCOLS_STR`.
+* The default value of `CURLOPT_CONNECTTIMEOUT` is 30 seconds. There is no default limit for the total time of a request: set `CURLOPT_TIMEOUT` or `CURLOPT_TIMEOUT_MS`.
+* The response body is written directly into the BLOB, so the memory use does not depend on the size of the response. `CURLOPT_MAXFILESIZE_LARGE` sets the maximum size of the response body in bytes. A larger response gives an error.
+* A request stops when its statement is cancelled or the attachment is shut down (the check is done two times in a second).
+* The request body is sent for the `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` methods, with a `Content-Length` header. For the other methods the `REQUEST_BODY` parameter is ignored.
+* A value of a numeric option must be a number. An option that `libcurl` does not accept gives an error.
 
 ### Procedure `HTTP_UTILS.HTTP_GET`
 

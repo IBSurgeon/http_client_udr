@@ -208,6 +208,18 @@ CURLOPT_USERAGENT=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 * [CURLOPT_USERAGENT](https://curl.haxx.se/libcurl/c/CURLOPT_USERAGENT.html)
 * [CURLOPT_FOLLOWLOCATION](https://curl.haxx.se/libcurl/c/CURLOPT_FOLLOWLOCATION.html) (значение по умолчанию 1)
 * [CURLOPT_MAXREDIRS](https://curl.haxx.se/libcurl/c/CURLOPT_MAXREDIRS.html) (значение по умолчанию 50)
+* [CURLOPT_PROTOCOLS_STR](https://curl.haxx.se/libcurl/c/CURLOPT_PROTOCOLS_STR.html) (значение по умолчанию `http,https`)
+* [CURLOPT_REDIR_PROTOCOLS_STR](https://curl.haxx.se/libcurl/c/CURLOPT_REDIR_PROTOCOLS_STR.html) (значение по умолчанию `http,https`)
+* [CURLOPT_MAXFILESIZE_LARGE](https://curl.haxx.se/libcurl/c/CURLOPT_MAXFILESIZE_LARGE.html) (по умолчанию без ограничения)
+
+#### Значения по умолчанию и ограничения
+
+* По умолчанию разрешены только протоколы `http` и `https`. Другие протоколы `libcurl` (`file`, `ftp`, `scp` и прочие) дают доступ к файлам и службам сервера базы данных. Чтобы разрешить их, задайте `CURLOPT_PROTOCOLS_STR`, например `CURLOPT_PROTOCOLS_STR=http,https,ftp`. Для редиректов есть отдельный список: `CURLOPT_REDIR_PROTOCOLS_STR`.
+* Значение `CURLOPT_CONNECTTIMEOUT` по умолчанию равно 30 секундам. Общее время запроса по умолчанию не ограничено: задайте `CURLOPT_TIMEOUT` или `CURLOPT_TIMEOUT_MS`.
+* Тело ответа записывается сразу в BLOB, поэтому расход памяти не зависит от размера ответа. `CURLOPT_MAXFILESIZE_LARGE` задаёт максимальный размер тела ответа в байтах. Ответ большего размера вызывает ошибку.
+* Запрос прерывается при отмене оператора или при отключении соединения (проверка выполняется два раза в секунду).
+* Тело запроса отправляется для методов `POST`, `PUT`, `PATCH`, `DELETE` и `OPTIONS`, с заголовком `Content-Length`. Для остальных методов параметр `REQUEST_BODY` игнорируется.
+* Значение числовой опции должно быть числом. Опция, которую `libcurl` не принимает, вызывает ошибку.
 
 Список поддерживаемых опций зависит от того с какой версий `libcurl` происходила сборка библиотеки.
 
