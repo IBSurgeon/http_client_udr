@@ -53,6 +53,15 @@
   (LIBCURL_VERSION_NUM >= CURL_VERSION_BITS(x, y, z))
 #endif
 
+// curl_url_strerror was added in curl 7.80.0,
+// the URL API itself (CURLUcode) is available since curl 7.62.0
+#if CURL_AT_LEAST_VERSION(7,62,0) && !CURL_AT_LEAST_VERSION(7,80,0)
+static inline std::string curl_url_strerror(CURLUcode code)
+{
+    return "URL API error (CURLUcode " + std::to_string(static_cast<int>(code)) + ").";
+}
+#endif
+
 namespace {
 
     constexpr unsigned int BUFFER_LARGE = 16384;
